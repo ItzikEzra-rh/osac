@@ -1,0 +1,17 @@
+diff --git a/osac-ui/libs/ui-components/src/components/Form/MultiSelectField.test.tsx b/osac-ui/libs/ui-components/src/components/Form/MultiSelectField.test.tsx
+index 72b4ab76de2515a15366fc0e7fe02d916c5d54bb..f21464c1f17eb9602a253591eb1c1c928ab82efa 100644
+--- a/osac-ui/libs/ui-components/src/components/Form/MultiSelectField.test.tsx
++++ b/osac-ui/libs/ui-components/src/components/Form/MultiSelectField.test.tsx
+@@ -58,12 +57,0 @@ describe('MultiSelectField', () => {
+-  it('updates Formik when the user selects an option', async () => {
+-    const user = userEvent.setup();
+-    renderMultiSelect();
+-
+-    await user.click(screen.getByRole('button', { name: 'Kinds' }));
+-    await user.click(screen.getByRole('option', { name: 'Large' }));
+-
+-    await waitFor(() => {
+-      expect(screen.getByLabelText('formik-value')).toHaveTextContent('large');
+-    });
+-  });
+-
