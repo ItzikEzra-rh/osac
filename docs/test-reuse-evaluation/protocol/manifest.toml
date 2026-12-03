@@ -1,0 +1,27 @@
+[packaging]
+repository = "https://github.com/ItzikEzra-rh/osac.git"
+base_branch = "main"
+base = "e5de8dc4ae3f16c72b5a52a6357fd670a9bd8567"
+
+[replay]
+repository = "https://github.com/osac-project/osac.git"
+guidance_ref = "refs/pull/2830/head"
+baseline = "728dc7f2f59a95aafd8b41dbd27841ab1a13488e"
+guidance = "7380a3c7401e91bf285768a98081759b6d424ddd"
+policy_paths = ["AGENTS.md", "docs/AI-POLICY.md", "docs/INTEGRATION-TESTING.md"]
+
+[cases.formik]
+path = "osac-ui/libs/ui-components/src/components/Form/MultiSelectField.test.tsx"
+seed_sha256 = "6c159eb43381823b98663bb5c9d0f5dcf344308e0d21f6f13b4f05caf9ec8f45"
+review_sha256 = "612a80055a03caf0d20aea2fd4f1313626738c3284726efea81ac214bd724996"
+
+[cases.disk-image]
+path = "fulfillment-service/it/it_disk_images_api_test.go"
+seed_sha256 = "dc7ba9b7c4560606f364bd0426d1cabffb672447d5cc06b8d8d9aea8ebefbd18"
+review_sha256 = "a44d2d7253cbc8083bdc0f8dbd45252fdb198162a555fd818c4073f8a74885ba"
+
+[cases.vm-resize]
+path = "tests/e2e/vmaas/regression/resize/test_compute_instance_resize.py"
+seed_context = ["tests/e2e/vmaas/regression/resize/README.md"]
+seed_sha256 = "01df2f82a1087b9e03d6306b5f99135ba8db98424e2355946c5bc523ac0fb751"
+review_sha256 = "af5c57aec729b8a806f29e9159af881bc0f2422e7eacf63cabc9c88eec1bdea1"
