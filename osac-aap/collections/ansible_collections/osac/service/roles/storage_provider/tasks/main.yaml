@@ -1,0 +1,219 @@
+---
+# Input validation fires here, before any include_tasks dispatch.
+# This is the single point of validation — provider roles must never be called
+# directly via include_role from playbooks, bypassing this dispatcher.
+# Provider and protocol validation is NOT hardcoded here — providers are discovered
+# dynamically (role must exist as osac.templates.{provider}_storage), and protocols
+# are validated by each provider role via its meta/osac.yaml capabilities.
+
+- name: Validate storage_provider_tiers is a non-empty list
+  ansible.builtin.fail:
+    msg: >-
+      storage_provider_tiers must be a non-empty list of dicts with name, protocol, and provider.
+      Got: {{ storage_provider_tiers | default('undefined') | to_json }}
+  when: >-
+    storage_provider_tiers is not defined
+    or storage_provider_tiers | length == 0
+
+- name: Validate each tier has required fields (name, protocol, provider)
+  ansible.builtin.fail:
+    msg: >-
+      Each tier in storage_provider_tiers must have 'name', 'protocol', and 'provider' fields.
+      Invalid tier: {{ item | to_json }}
+  loop: "{{ storage_provider_tiers }}"
+  when: >-
+    item.name is not defined or item.name | length == 0
+    or item.protocol is not defined or item.protocol | length == 0
+    or item.provider is not defined or item.provider | length == 0
+
+- name: Validate tier names are valid DNS labels (lowercase alphanumeric + hyphens, 1-63 chars)
+  ansible.builtin.fail:
+    msg: >-
+      Tier name '{{ item.name }}' is not a valid DNS label.
+      Must be 1-63 characters, lowercase alphanumeric and hyphens only,
+      no leading or trailing hyphens.
+  loop: "{{ storage_provider_tiers }}"
+  when: item.name is not defined or not (item.name | regex_search('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'))
+
+# A tier name can be a valid 1-63 char DNS label on its own yet still be unusable: tiers
+# with configured qos_limits get a derived qos_policy of '<name>-qos' below, which must
+# ALSO be a valid (<=63 char) DNS label. Caught here, at the same point as the other
+# tier-name checks, rather than surfacing later as a confusing failure on the derived
+# value. The has-QoS-limits condition itself is computed once, below, and shared with
+# the derivation step so the two can't drift out of sync.
+- name: Compute QoS-enabled tier names (single source for length-guard and derivation)
+  ansible.builtin.set_fact:
+    _qos_enabled_tier_names: >-
+      {% set _names = [] -%}
+      {% for _tier in storage_provider_tiers -%}
+      {% if _tier.qos_limits is defined and _tier.qos_limits.static_limits is defined and
+            ((_tier.qos_limits.static_limits.max_reads_bw_mbps | default(0) | int) > 0 or
+             (_tier.qos_limits.static_limits.max_writes_bw_mbps | default(0) | int) > 0) -%}
+      {% set _ = _names.append(_tier.name) -%}
+      {% endif -%}
+      {% endfor -%}
+      {{ _names }}
+
+- name: Validate QoS-enabled tier names leave room for the derived '-qos' suffix
+  ansible.builtin.fail:
+    msg: >-
+      Tier name '{{ item.name }}' is {{ item.name | length }} characters. Tiers with
+      configured qos_limits get a derived qos_policy of '{{ item.name }}-qos', which must
+      also be a valid DNS label (max 63 characters) — so tier names with QoS limits
+      configured are capped at 59 characters (63 minus the 4-character '-qos' suffix).
+  loop: "{{ storage_provider_tiers }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: >-
+    (item.name | length > 59) and (item.name in _qos_enabled_tier_names)
+
+- name: Validate tier names are unique across the entire list
+  ansible.builtin.fail:
+    msg: >-
+      storage_provider_tiers contains duplicate tier names.
+      Names must be unique. Got: {{ storage_provider_tiers | map(attribute='name') | list | to_json }}
+  when: >-
+    (storage_provider_tiers | map(attribute='name') | list | unique | length)
+    != (storage_provider_tiers | length)
+
+- name: Validate each tier's provider name is a valid DNS label
+  ansible.builtin.fail:
+    msg: >-
+      Invalid provider '{{ item.provider }}' in tier '{{ item.name }}'.
+      Must be a valid DNS label (1-63 chars, lowercase alphanumeric and hyphens).
+  loop: "{{ storage_provider_tiers }}"
+  when: item.provider is not regex('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+
+- name: Validate each tier's protocol is a non-empty string
+  ansible.builtin.fail:
+    msg: >-
+      Invalid protocol '{{ item.protocol }}' in tier '{{ item.name }}'.
+      Must be a non-empty string. Valid protocols are provider-specific
+      (declared in each provider role's meta/osac.yaml capabilities).
+  loop: "{{ storage_provider_tiers }}"
+  when: item.protocol | length == 0
+
+# qos_policy is entirely system-derived — any caller-supplied value is ignored and
+# discarded, never inspected or preserved, consistent with how every other field not
+# in this role's schema is treated (storage_provider_tiers has no elements:/options:
+# schema, so unrecognized tier fields are already silently ignored rather than
+# rejected; qos_policy previously broke that pattern by preserving a caller's value
+# as-is). This is what guarantees every caller actually gets consistent naming, rather
+# than merely being true by convention as long as no caller happens to set it.
+#
+# Written to a role-internal fact, not storage_provider_tiers itself: role/include_role
+# params outrank set_fact for the lifetime of the role invocation, so reassigning
+# storage_provider_tiers here would silently keep the caller-supplied, un-derived value.
+#
+# Only derived for tiers with a configured (non-zero) qos_limits — a tier with no
+# read/write bandwidth limits is treated as "no QoS enforcement wanted" and ends up
+# with no qos_policy at all, even if the caller supplied one. The Tier API always sends
+# a qos_limits block (defaulting to zero when unconfigured), so zero-in-both-directions
+# is the only "opt out" signal available without a dedicated field on the tier definition.
+- name: Derive qos_policy for tiers with configured QoS limits, discarding any caller-supplied value
+  ansible.builtin.set_fact:
+    _storage_provider_tiers: >-
+      {% set _tiers = [] -%}
+      {% for _tier in storage_provider_tiers -%}
+      {% set _tier_without_qos_policy = _tier | dict2items | rejectattr('key', 'equalto', 'qos_policy') | items2dict -%}
+      {% set _ = _tiers.append(
+           (_tier_without_qos_policy | combine({'qos_policy': _tier.name + '-qos'})) if (_tier.name in _qos_enabled_tier_names)
+           else _tier_without_qos_policy
+         ) -%}
+      {% endfor -%}
+      {{ _tiers }}
+
+- name: Validate derived qos_policy is a valid DNS label
+  ansible.builtin.fail:
+    msg: >-
+      Tier '{{ item.name }}' has an invalid qos_policy: '{{ item.qos_policy }}'.
+      Must be a non-empty string matching DNS label rules (1-63 chars, lowercase alphanumeric and hyphens).
+  loop: "{{ _storage_provider_tiers }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - item.qos_policy is defined
+    - item.qos_policy is not regex('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+
+- name: Validate tenant_name is set
+  ansible.builtin.fail:
+    msg: "tenant_name must be a non-empty string (set at play level from the Tenant CR or ComputeInstance tenant reference)."
+  when: tenant_name is not defined or tenant_name | length == 0
+
+- name: Validate tenant_namespace is set
+  ansible.builtin.fail:
+    msg: "tenant_namespace must be a non-empty string (set at play level from the Tenant CR or ComputeInstance tenant reference)."
+  when: tenant_namespace is not defined or tenant_namespace | length == 0
+
+- name: Validate storage_provider_action is supported
+  ansible.builtin.fail:
+    msg: >-
+      Invalid storage_provider_action '{{ storage_provider_action }}'. Must be one of:
+      setup, ensure_storage_class, teardown_cluster_storage, teardown_backend.
+  when: storage_provider_action not in ['setup', 'ensure_storage_class', 'teardown_cluster_storage', 'teardown_backend']
+
+- name: Extract unique providers from tier list
+  ansible.builtin.set_fact:
+    _unique_providers: "{{ _storage_provider_tiers | map(attribute='provider') | map('replace', '-', '_') | unique | sort | list }}"
+
+- name: Validate each tier has backend_id defined
+  block:
+    # Undefined, null and empty-string backend_id are all the same failure: the
+    # tier names no backend, so no dispatch can be built for it. An empty string
+    # must NOT be filtered out silently — that produced a tier with no dispatch,
+    # no Secret and no warning, while _unique_providers still enabled that
+    # vendor's CSI controller.
+    - name: Check for tiers with undefined, null, or empty backend_id
+      ansible.builtin.set_fact:
+        _tiers_missing_backend_id: >-
+          {% set _bad = [] -%}
+          {% for _tier in _storage_provider_tiers -%}
+          {% if _tier.backend_id is not defined or _tier.backend_id is none
+                or (_tier.backend_id | string | length) == 0 -%}
+          {% set _ = _bad.append(_tier) -%}
+          {% endif -%}
+          {% endfor -%}
+          {{ _bad }}
+
+    - name: Build structured failure artifact for missing backend_id
+      ansible.builtin.set_fact:
+        osac_storage_provider_failures: >-
+          {{ osac_storage_provider_failures | default([]) + [{
+               'reason': 'missing_backend_id',
+               'tiers': _tiers_missing_backend_id | map(attribute='name') | list,
+               'backend_ids': [],
+               'message': "Tier '" + (_tiers_missing_backend_id[0].name) + "' (provider '"
+                          + (_tiers_missing_backend_id[0].provider) + "') has no backend_id."
+                          + " Every storage tier must specify a backend_id."
+             }] }}
+      when: _tiers_missing_backend_id | length > 0
+
+    - name: Fail if any tier has an undefined, null, or empty backend_id
+      ansible.builtin.fail:
+        msg: >-
+          Tier '{{ _tiers_missing_backend_id[0].name }}' (provider '{{ _tiers_missing_backend_id[0].provider }}') has no backend_id.
+          Every storage tier must specify a backend_id.
+      when: _tiers_missing_backend_id | length > 0
+
+# Every tier is guaranteed to carry a usable backend_id by the validation above,
+# so this derivation does not re-filter: a tier that reached this point always
+# contributes a (provider, backend_id) pair.
+- name: Derive provider backend pairs from tier list
+  ansible.builtin.set_fact:
+    _provider_backend_pairs: >-
+      {% set _pairs = [] -%}
+      {% for _tier in _storage_provider_tiers -%}
+      {% set _normalized_provider = _tier.provider | replace('-', '_') -%}
+      {% set _pair = {'provider': _normalized_provider, 'backend_id': _tier.backend_id | string} -%}
+      {% if _pair not in _pairs -%}
+      {% set _ = _pairs.append(_pair) -%}
+      {% endif -%}
+      {% endfor -%}
+      {{ _pairs | sort(attribute='provider,backend_id') }}
+
+- name: Set dispatch action
+  ansible.builtin.set_fact:
+    _dispatch_action: "{{ storage_provider_action }}"
+
+- name: Dispatch to storage action task file
+  ansible.builtin.include_tasks: "{{ storage_provider_action }}.yaml"
