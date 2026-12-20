@@ -140,10 +140,6 @@ stringData:
   init.sh: |
     #!/bin/bash
     psql <<'.'
-    create user {{ .Values.bundledPostgres.database.user }};
-    create database {{ .Values.bundledPostgres.database.name }} owner {{ .Values.bundledPostgres.database.user }};
-    create user metering;
-    create database metering owner metering;
     {{- if .Values.netbox.enabled }}
     create user netbox;
     create database netbox owner netbox;
