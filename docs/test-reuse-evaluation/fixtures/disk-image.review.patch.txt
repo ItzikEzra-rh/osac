@@ -1,0 +1,28 @@
+diff --git a/fulfillment-service/it/it_disk_images_api_test.go b/fulfillment-service/it/it_disk_images_api_test.go
+index 8df739df40f2b7c97616861f6ad5a566ea7f8e64..a45815aed1fdafad36cc0f93bd9a23448c15db44 100644
+--- a/fulfillment-service/it/it_disk_images_api_test.go
++++ b/fulfillment-service/it/it_disk_images_api_test.go
+@@ -98,0 +99,23 @@ var _ = Describe("DiskImage API", Label("disk-images"), func() {
++		architectureFilter := fmt.Sprintf("this.id == %q && 1 in this.spec.architecture", available.GetId())
++		listed, err := client.List(ctx, publicv1.DiskImagesListRequest_builder{Filter: new(architectureFilter)}.Build())
++		Expect(err).NotTo(HaveOccurred())
++		Expect(listed.GetItems()).To(HaveLen(1))
++		Expect(listed.GetItems()[0].GetId()).To(Equal(available.GetId()))
++
++		architectureFilter = fmt.Sprintf("this.id == %q && 2 in this.spec.architecture", available.GetId())
++		listed, err = client.List(ctx, publicv1.DiskImagesListRequest_builder{Filter: new(architectureFilter)}.Build())
++		Expect(err).NotTo(HaveOccurred())
++		Expect(listed.GetItems()).To(BeEmpty())
++
++		arm64 := createPublicDiskImageFixture(ctx, client, "shared", publicv1.Architecture_ARCHITECTURE_ARM64)
++		s390x := createPublicDiskImageFixture(ctx, client, "shared", publicv1.Architecture_ARCHITECTURE_S390X)
++		architectureFilter = fmt.Sprintf("this.id in [%q, %q, %q] && (2 in this.spec.architecture || 3 in this.spec.architecture)",
++			available.GetId(), arm64.GetId(), s390x.GetId())
++		listed, err = client.List(ctx, publicv1.DiskImagesListRequest_builder{Filter: new(architectureFilter)}.Build())
++		Expect(err).NotTo(HaveOccurred())
++		ids := make([]string, len(listed.GetItems()))
++		for i, item := range listed.GetItems() {
++			ids[i] = item.GetId()
++		}
++		Expect(ids).To(ConsistOf(arm64.GetId(), s390x.GetId()))
++

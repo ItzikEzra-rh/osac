@@ -1,0 +1,54 @@
+diff --git a/tests/e2e/vmaas/regression/resize/README.md b/tests/e2e/vmaas/regression/resize/README.md
+index 75929176829e5ec4f6f63c761b6513e23b3a28d3..1f04a9b045b60a91b688224b26a58f5985e5d43e 100644
+--- a/tests/e2e/vmaas/regression/resize/README.md
++++ b/tests/e2e/vmaas/regression/resize/README.md
+@@ -14 +13,0 @@ Resize test coverage is split between VMaaS sanity and regression suites.
+-| TC-FR4-02 | Regression | `test_resize_to_current_obsolete_type_is_noop_via_cli` |
+diff --git a/tests/e2e/vmaas/regression/resize/test_compute_instance_resize.py b/tests/e2e/vmaas/regression/resize/test_compute_instance_resize.py
+index 4390d9aa9eaa9a66149732635b8e5665ac759504..1913b69e9166b8acca9f3416b35c92c6f97c6d4f 100644
+--- a/tests/e2e/vmaas/regression/resize/test_compute_instance_resize.py
++++ b/tests/e2e/vmaas/regression/resize/test_compute_instance_resize.py
+@@ -32 +31,0 @@ from tests.e2e.vmaas.sanity.test_compute_instance_instance_type import (
+-    _condition_status,
+@@ -45 +43,0 @@ from tests.e2e.vmaas.sanity.test_compute_instance_instance_type import (
+-from tests.e2e.vmaas.sanity.test_compute_instance_instance_type import medium_instance_type as medium_instance_type
+@@ -121,39 +118,0 @@ def test_resize_rejects_missing_instance_type_via_cli(
+-@pytest.mark.usefixtures("compute_instance_type_editor")
+-def test_resize_to_current_obsolete_type_is_noop_via_cli(
+-    cli: OsacCLI,
+-    grpc: GRPCClient,
+-    private_grpc: GRPCClient,
+-    k8s_hub_client: K8sClient,
+-    active_instance_type: str,
+-    medium_instance_type: str,
+-    running_compute_instance_factory: Callable[[str], tuple[str, str]],
+-    monkeypatch: pytest.MonkeyPatch,
+-) -> None:
+-    """TC-FR4-02: an obsolete current type remains valid as a no-op."""
+-    ci_id, cr_name = running_compute_instance_factory("active")
+-    private_grpc.update_instance_type(name=active_instance_type, state="INSTANCE_TYPE_STATE_DEPRECATED")
+-    private_grpc.call(
+-        service="osac.private.v1.InstanceTypes/Update",
+-        data={
+-            "object": {
+-                "id": active_instance_type,
+-                "spec": {
+-                    "deprecation": {
+-                        "replacement": {"name": medium_instance_type},
+-                        "obsolescence_timestamp": "2030-01-01T00:00:00Z",
+-                    }
+-                },
+-            },
+-            "updateMask": {"paths": ["spec.deprecation.replacement", "spec.deprecation.obsolescence_timestamp"]},
+-        },
+-    )
+-    private_grpc.update_instance_type(name=active_instance_type, state="INSTANCE_TYPE_STATE_OBSOLETE")
+-    before = _configuration_snapshot(k8s_hub_client.get_json(resource="computeinstance", name=cr_name))
+-    monkeypatch.setenv("OSAC_E2E_TARGET_INSTANCE_TYPE", active_instance_type)
+-    cli.edit_compute_instance(uuid=ci_id)
+-    assert _instance_type_name(grpc.get_compute_instance(ci_id=ci_id)) == active_instance_type
+-    current = k8s_hub_client.get_json(resource="computeinstance", name=cr_name)
+-    assert _configuration_snapshot(current) == before
+-    assert _condition_status(current, "ConfigurationApplied") == "True"
+-
+-
