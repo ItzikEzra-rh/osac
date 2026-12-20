@@ -1,0 +1,242 @@
+{{/*
+Copyright (c) 2025 Red Hat Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+the License. You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+specific language governing permissions and limitations under the License.
+*/}}
+
+{{- $caBundleConfigMap := required "certs.caBundle.configMap is required" .Values.certs.caBundle.configMap }}
+{{- $authIssuerUrl := tpl (required "auth.issuerUrl is required" .Values.auth.issuerUrl) . }}
+{{- $authControllerCredentials := required "auth.controllerCredentials is required" .Values.auth.controllerCredentials }}
+{{- $idpUrl := tpl (required "idp.url is required" .Values.idp.url) . }}
+{{- $idpCredentials := required "idp.credentials is required" .Values.idp.credentials }}
+{{- $vaultEndpoint := tpl (required "vault.endpoint is required" .Values.vault.endpoint) . }}
+{{- $vaultNamespace := required "vault.namespace is required" .Values.vault.namespace }}
+{{- $vaultKVMountPath := required "vault.kvMountPath is required" .Values.vault.kvMountPath }}
+{{- $vaultTransitMountPath := required "vault.transitMountPath is required" .Values.vault.transitMountPath }}
+{{- if eq $vaultTransitMountPath $vaultKVMountPath }}
+{{- fail "vault.transitMountPath must differ from vault.kvMountPath" }}
+{{- end }}
+{{- $vaultCredentials := required "vault.credentials is required" .Values.vault.credentials }}
+{{- $vaultIssuerURL := tpl (required "vault.keycloakIssuerUrl is required" .Values.vault.keycloakIssuerUrl) . }}
+{{- $vaultClientID := required "vault.keycloakClientId is required" .Values.vault.keycloakClientId }}
+{{- $vaultLifecycleRole := required "vault.lifecycleRole is required" .Values.vault.lifecycleRole }}
+{{- $globalValues := index .Values "global" | default dict }}
+{{- $networkingValues := index $globalValues "networking" | default dict }}
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: fulfillment-controller
+spec:
+  selector:
+    matchLabels:
+      app: fulfillment-controller
+  replicas: 1
+  strategy:
+    type: {{ if .Values.debug }}Recreate{{ else }}RollingUpdate{{ end }}
+  template:
+    metadata:
+      labels:
+        app: fulfillment-controller
+    spec:
+      volumes:
+      - name: cas
+        configMap:
+          name: {{ $caBundleConfigMap }}
+      - name: tls
+        secret:
+          secretName: fulfillment-controller-tls
+      - name: credentials
+        projected:
+          sources:
+          {{ range $authControllerCredentials }}
+          {{ if .configMap }}
+          - configMap:
+              name: {{ .configMap.name }}
+              items:
+              {{ range .configMap.items }}
+              - key: {{ .key }}
+                path: {{ .param }}
+              {{ end }}
+          {{ end }}
+          {{ if .secret }}
+          - secret:
+              name: {{ .secret.name }}
+              items:
+              {{ range .secret.items }}
+              - key: {{ .key }}
+                path: {{ .param }}
+              {{ end }}
+          {{ end }}
+          {{ end }}
+      - name: idp-credentials
+        projected:
+          sources:
+          {{- range $idpCredentials }}
+          {{- if .configMap }}
+          - configMap:
+              name: {{ .configMap.name }}
+              items:
+              {{- range .configMap.items }}
+              - key: {{ .key }}
+                path: {{ .param }}
+              {{- end }}
+          {{- end }}
+          {{- if .secret }}
+          - secret:
+              name: {{ .secret.name }}
+              items:
+              {{- range .secret.items }}
+              - key: {{ .key }}
+                path: {{ .param }}
+              {{- end }}
+          {{- end }}
+          {{- end }}
+      - name: vault-credentials
+        projected:
+          sources:
+          {{- range $vaultCredentials }}
+          {{- if .configMap }}
+          - configMap:
+              name: {{ .configMap.name }}
+              items:
+              {{- range .configMap.items }}
+              - key: {{ .key }}
+                path: {{ .param }}
+              {{- end }}
+          {{- end }}
+          {{- if .secret }}
+          - secret:
+              name: {{ .secret.name }}
+              items:
+              {{- range .secret.items }}
+              - key: {{ .key }}
+                path: {{ .param }}
+              {{- end }}
+          {{- end }}
+          {{- end }}
+      {{- if and .Values.vault.endpoint .Values.vault.caBundle.configMap }}
+      - name: vault-cas
+        configMap:
+          name: {{ .Values.vault.caBundle.configMap }}
+      {{- end }}
+      containers:
+      - name: controller
+        image: {{ .Values.images.service.repository }}:{{ .Values.images.service.tag }}
+        imagePullPolicy: {{ .Values.images.service.pullPolicy }}
+        volumeMounts:
+        - name: cas
+          mountPath: /etc/fulfillment-controller/tls/cas
+        {{- if and .Values.vault.endpoint .Values.vault.caBundle.configMap }}
+        - name: vault-cas
+          mountPath: /etc/fulfillment-controller/vault-cas
+          readOnly: true
+        {{- end }}
+        - name: tls
+          mountPath: /etc/fulfillment-controller/tls
+        - name: credentials
+          mountPath: /etc/fulfillment-controller/credentials
+          readOnly: true
+        - name: idp-credentials
+          mountPath: /etc/fulfillment-controller/idp
+          readOnly: true
+        - name: vault-credentials
+          mountPath: /etc/fulfillment-controller/vault
+          readOnly: true
+        command:
+        {{ if .Values.debug }}
+        - dlv
+        - exec
+        - /usr/local/bin/fulfillment-service
+        - --headless
+        - --api-version=2
+        - --listen=:30003
+        - --accept-multiclient
+        - --continue
+        - --
+        {{ else }}
+        - /usr/local/bin/fulfillment-service
+        {{ end }}
+        - start
+        - controller
+        - --sync={{ if and (hasKey (.Values.controller | default dict) "sync") (ne .Values.controller.sync nil) }}{{ .Values.controller.sync }}{{ else }}true{{ end }}
+        - --log-level={{ .Values.log.level }}
+        - --log-headers={{ .Values.log.headers }}
+        - --log-bodies={{ .Values.log.bodies }}
+        - --ca-file=/etc/fulfillment-controller/tls/cas
+        - --auth-issuer-url={{ $authIssuerUrl }}
+        - --auth-client-id-file=/etc/fulfillment-controller/credentials/client-id
+        - --auth-client-secret-file=/etc/fulfillment-controller/credentials/client-secret
+        - --idp-provider={{ .Values.idp.provider }}
+        - --idp-url={{ $idpUrl }}
+        - --idp-client-id-file=/etc/fulfillment-controller/idp/client-id
+        - --idp-client-secret-file=/etc/fulfillment-controller/idp/client-secret
+        - --grpc-server-address=fulfillment-internal-api:8001
+        - --grpc-keep-alive=5m
+        - --grpc-listener-address=0.0.0.0:8000
+        - --grpc-listener-tls-crt=/etc/fulfillment-controller/tls/tls.crt
+        - --grpc-listener-tls-key=/etc/fulfillment-controller/tls/tls.key
+        - --metrics-listener-address=0.0.0.0:8002
+        {{- include "fulfillment-service.networkingArgs" . | nindent 8 }}
+        - --vault-endpoint={{ $vaultEndpoint }}
+        - --vault-namespace={{ $vaultNamespace }}
+        - --vault-kv-mount-path={{ $vaultKVMountPath }}
+        - --vault-transit-mount-path={{ $vaultTransitMountPath }}
+        - --vault-lifecycle-role={{ $vaultLifecycleRole }}
+        - --vault-lifecycle-mount-path={{ .Values.vault.lifecycleMountPath }}
+        - --vault-keycloak-client-id={{ $vaultClientID }}
+        - --vault-keycloak-client-secret-file=/etc/fulfillment-controller/vault/client-secret
+        - --vault-keycloak-issuer-url={{ $vaultIssuerURL }}
+        - --vault-keycloak-audience={{ .Values.vault.keycloakAudience }}
+        {{- if .Values.vault.caBundle.configMap }}
+        - --vault-ca-cert-file=/etc/fulfillment-controller/vault-cas/bundle.pem
+        {{- end }}
+        ports:
+        - name: grpc
+          containerPort: 8000
+          protocol: TCP
+        - name: metrics
+          containerPort: 8002
+          protocol: TCP
+        {{ if .Values.debug }}
+        - name: debug
+          containerPort: 30003
+          hostPort: 30003
+          protocol: TCP
+        {{ end }}
+        {{ if not .Values.debug }}
+        livenessProbe:
+          exec:
+            command:
+            - /usr/local/bin/fulfillment-service
+            - probe
+            - grpc-server
+            - --ca-file=/etc/fulfillment-controller/tls/ca.crt
+            - --grpc-server-address=localhost:8000
+            - --grpc-server-timeout=1s
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 5
+        readinessProbe:
+          exec:
+            command:
+            - /usr/local/bin/fulfillment-service
+            - probe
+            - grpc-server
+            - --ca-file=/etc/fulfillment-controller/tls/ca.crt
+            - --grpc-server-address=localhost:8000
+            - --grpc-server-timeout=1s
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 5
+        {{ end }}

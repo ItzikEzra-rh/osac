@@ -1,0 +1,146 @@
+{{- if .Values.lvms.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: register-local-storage
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "31"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+    "helm.sh/hook-output-log-policy": hook-failed
+spec:
+  backoffLimit: 5
+  # waitForFulfillment polls up to 60 × (30s curl + 10s sleep) = 2400s worst case.
+  # This deadline must exceed that to avoid premature termination.
+  activeDeadlineSeconds: 3000
+  template:
+    metadata:
+      labels:
+        {{- include "osac.labels" . | nindent 8 }}
+      annotations:
+        openshift.io/required-scc: restricted-v2
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        {{- if not (.Capabilities.APIVersions.Has "security.openshift.io/v1") }}
+        runAsUser: 1000
+        fsGroup: 1000
+        {{- end }}
+      automountServiceAccountToken: false
+      initContainers:
+      {{- include "osac.waitForFulfillment" . | nindent 6 }}
+      containers:
+      - name: register-storage
+        image: {{ .Values.cliImage }}
+        command:
+          - /bin/bash
+          - -euo
+          - pipefail
+          - -c
+          - |
+            {{- include "osac.fulfillmentAccessTokenFunction" . | nindent 12 }}
+            AUTH_TOKEN=$(get_fulfillment_access_token)
+            API="https://fulfillment-internal-api:8001/api/private/v1"
+
+            # Step 1: Create the local StorageBackend. Capture the ID whether
+            # this is the first install (2xx) or a re-install (409 = already exists).
+            BACKEND_RESP=$(mktemp)
+            BACKEND_CODE=$(curl -sS {{ include "osac.fulfillmentCurlTLS" . }} \
+              --connect-timeout 5 --max-time 30 \
+              -o "${BACKEND_RESP}" -w '%{http_code}' \
+              -X POST "${API}/storage_backends" \
+              -H "Authorization: Bearer ${AUTH_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d '{"metadata":{"name":"local"},"spec":{"provider":"lvms","endpoint":"n/a","credentials":{"username":"n/a","password":"n/a"}}}')
+
+            case "${BACKEND_CODE}" in
+              2??)
+                BACKEND_ID=$(python3 -c "import sys,json; print(json.load(open('${BACKEND_RESP}'))['id'])")
+                echo "StorageBackend 'local' created (id: ${BACKEND_ID})."
+                ;;
+              409)
+                echo "StorageBackend 'local' already exists, verifying spec..."
+                EXISTING=$(curl -sS {{ include "osac.fulfillmentCurlTLS" . }} --connect-timeout 5 --max-time 30 \
+                  "${API}/storage_backends" \
+                  -H "Authorization: Bearer ${AUTH_TOKEN}")
+                BACKEND_ID=$(echo "${EXISTING}" | python3 -c "import sys,json; items=json.load(sys.stdin).get('items',[]); m=next((i for i in items if i.get('metadata',{}).get('name')=='local'),None); p=m.get('spec',{}).get('provider','') if m else ''; sys.stderr.write('ERROR: backend not found or wrong provider: '+p+'\n') or sys.exit(1) if not m or p!='lvms' else print(m['id'])")
+                echo "StorageBackend 'local' already registered with provider=lvms (id: ${BACKEND_ID})."
+                ;;
+              *)
+                echo "ERROR: Failed to create StorageBackend 'local' (HTTP ${BACKEND_CODE}):" >&2
+                cat "${BACKEND_RESP}" >&2
+                rm -f "${BACKEND_RESP}"
+                exit 1
+                ;;
+            esac
+            rm -f "${BACKEND_RESP}"
+
+            # Step 2: Create the local StorageTier referencing the backend by ID.
+            # LVMS provides block volumes -> STORAGE_PROTOCOL_BLOCK. Protocol is a top-level spec
+            # field. The API marshals enums by name, so create and verify both use the string form.
+            TIER_BODY=$(env BACKEND_ID="${BACKEND_ID}" python3 -c "import os, json; print(json.dumps({'metadata':{'name':'local'},'spec':{'protocol':'STORAGE_PROTOCOL_BLOCK','backends':[{'backend_id':os.environ['BACKEND_ID']}]}}))")
+            TIER_RESP=$(mktemp)
+            TIER_CODE=$(curl -sS {{ include "osac.fulfillmentCurlTLS" . }} \
+              --connect-timeout 5 --max-time 30 \
+              -o "${TIER_RESP}" -w '%{http_code}' \
+              -X POST "${API}/storage_tiers" \
+              -H "Authorization: Bearer ${AUTH_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "${TIER_BODY}")
+
+            case "${TIER_CODE}" in
+              2??) echo "StorageTier 'local' created." ;;
+              409)
+                echo "StorageTier 'local' already exists, verifying backend reference..."
+                EXISTING_TIER=$(curl -sS {{ include "osac.fulfillmentCurlTLS" . }} --connect-timeout 5 --max-time 30 \
+                  "${API}/storage_tiers" -H "Authorization: Bearer ${AUTH_TOKEN}")
+                echo "${EXISTING_TIER}" | env BACKEND_ID="${BACKEND_ID}" python3 -c "import sys, json, os; backend_id=os.environ['BACKEND_ID']; items=json.load(sys.stdin).get('items',[]); m=next((t for t in items if t.get('metadata',{}).get('name')=='local'),None); sys.exit(1) if not m else None; ok=next((b for b in m.get('spec',{}).get('backends',[]) if b.get('backend_id')==backend_id),None); protocol_ok=m.get('spec',{}).get('protocol')=='STORAGE_PROTOCOL_BLOCK'; (sys.stderr.write('ERROR: tier does not reference backend '+backend_id+' with protocol STORAGE_PROTOCOL_BLOCK\n'), sys.exit(1)) if not (ok and protocol_ok) else print('ok')"
+                ;;
+              *)
+                echo "ERROR: Failed to create StorageTier 'local' (HTTP ${TIER_CODE}):" >&2
+                cat "${TIER_RESP}" >&2
+                rm -f "${TIER_RESP}"
+                exit 1
+                ;;
+            esac
+            rm -f "${TIER_RESP}"
+
+            echo "Local storage registration complete."
+        env:
+        - name: HOME
+          value: /tmp
+        {{- include "osac.fulfillmentAuthEnv" . | nindent 8 }}
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: ca-bundle
+          mountPath: /etc/ca-bundle
+          readOnly: true
+        {{- include "osac.fulfillmentAuthVolumeMount" . | nindent 8 }}
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      - name: ca-bundle
+        configMap:
+          name: {{ .Values.service.certs.caBundle.configMap | required "service.certs.caBundle.configMap is required" }}
+          items:
+          - key: bundle.pem
+            path: bundle.pem
+      {{- include "osac.fulfillmentAuthVolume" . | nindent 6 }}
+      restartPolicy: OnFailure
+{{- end }}
