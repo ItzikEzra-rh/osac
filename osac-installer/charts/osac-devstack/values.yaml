@@ -1,0 +1,123 @@
+# OSAC dev-full local development stack
+osacNamespace: osac
+kindClusterName: osac-dev
+# Enabled only by the installer for Apple Silicon dev-full Kind clusters.
+arm64VmCompatibility:
+  enabled: false
+# CLI image for hook Jobs. On Apple Silicon, the installer builds an arm64
+# replacement with the same tag before installing the chart. The AWX
+# configuration hook uses Python's standard JSON library, so it does not
+# require jq in this image.
+cliImage: quay.io/openshift/origin-cli:4.20.0
+
+# Shared with the OSAC chart profile so devstack hooks use the same issuer and
+# credential Secret references as the main installer hooks.
+service:
+  auth:
+    issuerUrl: ""
+    controllerCredentials:
+      - secret:
+          name: fulfillment-controller-credentials
+          items:
+            - key: client-id
+              param: client-id
+            - key: client-secret
+              param: client-secret
+
+# --- KubeVirt/CDI/Multus ---
+virt:
+  enabled: true
+  multusVersion: "v4.2.0"
+  kubevirtVersion: ""  # Empty = latest stable
+  cdiVersion: ""       # Empty = latest stable
+
+# --- AWX ---
+# AWX instance is deployed in osacNamespace (not a separate namespace) for dev-full
+# simplicity - the operator watches its own namespace by default.
+awx:
+  enabled: true
+  configure:
+    enabled: true
+  operatorChart: awx-operator/awx-operator
+  operatorVersion: ""  # Empty = latest
+  executionEnvironment:
+    # Same image used by the OSAC AAP chart; includes every collection from
+    # osac-aap/collections/requirements.yml, including vastdata.vms.
+    image: ghcr.io/osac-project/osac-aap:latest  # PLACEHOLDER -- overwritten at release time
+    pull: missing
+  instance:
+    name: awx
+    serviceType: ClusterIP
+    postgresStorageClass: standard
+    projectsPersistence: false
+    resources:
+      postgres:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 512Mi}
+      web:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {cpu: "1", memory: 2Gi}
+      task:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {cpu: "1", memory: 2Gi}
+      ee:
+        requests: {cpu: 100m, memory: 128Mi}
+        limits: {cpu: "500m", memory: 1Gi}
+
+# --- OSAC UI (shared osac-ui chart) ---
+ui:
+  enabled: true
+  route:
+    enabled: false  # Kind uses the Gateway API HTTPRoute in templates/ui.yaml.
+  api:
+    fulfillment:
+      url: "https://fulfillment-api.osac.localhost:8000"
+      certs:
+        caBundle:
+          configMap: ca-bundle
+  auth:
+    oidcIssuerURL: "https://keycloak.osac.localhost:8443/realms/osac"
+    certs:
+      caBundle:
+        configMap: ca-bundle
+  images:
+    ui: ghcr.io/osac-project/osac-ui:latest  # DEV_FLOATING -- intentionally unpinned for local dev
+    pullPolicy: IfNotPresent
+
+# --- Catalog Seeding ---
+catalog:
+  enabled: true
+  internalApiService: fulfillment-internal-api
+  internalApiPort: 8001
+  diskImages:
+    - name: fedora
+      sourceType: SOURCE_TYPE_REGISTRY
+      sourceRef: quay.io/containerdisks/fedora:latest  # DEV_FLOATING -- intentionally unpinned for local dev
+  instanceTypes:
+    - {name: u1-small, cores: 2, memoryGib: 4, description: "2 cores, 4 GiB RAM"}
+    - {name: u1-medium, cores: 4, memoryGib: 8, description: "4 cores, 8 GiB RAM"}
+    - {name: u1-large, cores: 8, memoryGib: 16, description: "8 cores, 16 GiB RAM"}
+  templates:
+    - id: osac.templates.ocp_virt_vm
+      title: "Virtual Machine Template (Linux and Windows)"
+  catalogItems:
+    - name: linux-vm
+      title: "Linux Virtual Machine"
+      description: "Fedora-based VM with KVM acceleration"
+      templateId: osac.templates.ocp_virt_vm
+      published: true
+
+# --- Tenant Provisioning ---
+tenant:
+  enabled: true
+  name: tenant1
+  users: "tenant1_user,tenant1_admin"  # Comma-separated
+  keycloak:
+    namespace: keycloak
+    realm: osac
+
+# --- RBAC ---
+rbac:
+  create: true
+  serviceAccount:
+    name: devstack-admin

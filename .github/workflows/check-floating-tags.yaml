@@ -1,0 +1,83 @@
+name: Check Floating Image Tags
+
+on:
+  pull_request:
+    paths:
+      - 'fulfillment-service/charts/**/values.yaml'
+      - 'osac-operator/charts/**/values.yaml'
+      - 'bare-metal-fulfillment-operator/charts/**/values.yaml'
+      - 'osac-installer/charts/**/values.yaml'
+      - 'osac-aap/charts/**/values.yaml'
+      - 'osac-metering/charts/**/values.yaml'
+      - 'osac-csi-driver/charts/**/values.yaml'
+      - 'osac-ui/charts/**/values.yaml'
+      - '.github/scripts/check-floating-tags.sh'
+      - '.github/workflows/check-floating-tags.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-floating-tags-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      changes: ${{ steps.filter.outputs.changes || '[]' }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d  # v4.0.3
+        if: github.event_name == 'pull_request'
+        id: filter
+        with:
+          filters: |
+            fulfillment-service:
+              - 'fulfillment-service/charts/**/values.yaml'
+              - '.github/scripts/check-floating-tags.sh'
+              - '.github/workflows/check-floating-tags.yaml'
+            osac-operator:
+              - 'osac-operator/charts/**/values.yaml'
+              - '.github/scripts/check-floating-tags.sh'
+              - '.github/workflows/check-floating-tags.yaml'
+            bare-metal-fulfillment-operator:
+              - 'bare-metal-fulfillment-operator/charts/**/values.yaml'
+              - '.github/scripts/check-floating-tags.sh'
+              - '.github/workflows/check-floating-tags.yaml'
+            osac-installer:
+              - 'osac-installer/charts/**/values.yaml'
+              - '.github/scripts/check-floating-tags.sh'
+              - '.github/workflows/check-floating-tags.yaml'
+            osac-aap:
+              - 'osac-aap/charts/**/values.yaml'
+              - '.github/scripts/check-floating-tags.sh'
+              - '.github/workflows/check-floating-tags.yaml'
+            osac-metering:
+              - 'osac-metering/charts/**/values.yaml'
+              - '.github/scripts/check-floating-tags.sh'
+              - '.github/workflows/check-floating-tags.yaml'
+            osac-csi-driver:
+              - 'osac-csi-driver/charts/**/values.yaml'
+              - '.github/scripts/check-floating-tags.sh'
+              - '.github/workflows/check-floating-tags.yaml'
+
+  check-floating-tags:
+    name: Reject unmarked floating tags (${{ matrix.component }})
+    needs: changes
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: ${{ fromJSON(needs.changes.outputs.changes) }}
+    if: needs.changes.outputs.changes != '[]'
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Check for unmarked floating image tags
+      working-directory: ${{ matrix.component }}
+      run: bash ../.github/scripts/check-floating-tags.sh
