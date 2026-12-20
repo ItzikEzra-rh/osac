@@ -1,0 +1,33 @@
+{
+ "collection_info": {
+  "namespace": "ansible_network",
+  "name": "network_runner",
+  "version": "0.4.0",
+  "authors": [
+   "Ansible Network Team",
+   "Yoni Bettan <yonibettan@gmail.com>"
+  ],
+  "readme": "README.rst",
+  "tags": [
+   "networking",
+   "switching",
+   "vlan"
+  ],
+  "description": "Vendor-agnostic switch configuration via Ansible (VLAN, port, trunk management)",
+  "license": [],
+  "license_file": "LICENSE",
+  "dependencies": {},
+  "repository": "https://github.com/ybettan/network-runner",
+  "documentation": null,
+  "homepage": "https://github.com/ybettan/network-runner",
+  "issues": "https://github.com/ybettan/network-runner/issues"
+ },
+ "file_manifest_file": {
+  "name": "FILES.json",
+  "ftype": "file",
+  "chksum_type": "sha256",
+  "chksum_sha256": "d1be6cde0f23fce7fcdfa6432b55f0bd9d924b91b813f4d27d6983a4f035d45a",
+  "format": 1
+ },
+ "format": 1
+}
