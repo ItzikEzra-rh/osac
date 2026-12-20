@@ -1,0 +1,109 @@
+# Set update schedule for GitHub Actions, Go modules, Python (uv) dependencies, and container images
+
+version: 2
+updates:
+- package-ecosystem: "github-actions"
+  directory: "/"
+  schedule:
+    # Check for updates to GitHub Actions every week
+    interval: "weekly"
+    day: "friday"
+    time: "22:00"
+    timezone: "America/Los_Angeles"
+  groups:
+    # The shared workflows of osac-ci are pinned by commit with the release tag in a comment: one pull request per
+    # release moves all of them together (reviewed by wg-infra, as every workflow change is).
+    osac-ci:
+      patterns:
+        - "osac-project/osac-ci"
+
+- package-ecosystem: "gomod"
+  # These modules depend on each other (local directory replaces), so
+  # they must be updated together, in one PR.
+  directories:
+    - "/fulfillment-service"
+    - "/osac-operator"
+    - "/osac-operator/api"
+    - "/bare-metal-fulfillment-operator"
+  schedule:
+    # Check for updates to Go modules every week
+    interval: "weekly"
+    day: "friday"
+    time: "22:00"
+    timezone: "America/Los_Angeles"
+  groups:
+    osac-go-dependencies:
+      patterns:
+        - "*"
+  commit-message:
+    prefix: "NO-ISSUE"
+
+- package-ecosystem: "gomod"
+  directory: "/osac-csi-driver"
+  schedule:
+    # Check for updates to Go modules every week
+    interval: "weekly"
+    day: "friday"
+    time: "22:00"
+    timezone: "America/Los_Angeles"
+  groups:
+    osac-csi-driver-go-dependencies:
+      patterns:
+        - "*"
+  commit-message:
+    prefix: "NO-ISSUE"
+
+- package-ecosystem: "uv"
+  directory: "/osac-aap"
+  schedule:
+    # Check for updates to Python (uv) dependencies every week
+    interval: "weekly"
+    day: "friday"
+    time: "22:00"
+    timezone: "America/Los_Angeles"
+  groups:
+    osac-aap-python-dependencies:
+      patterns:
+        - "*"
+  commit-message:
+    prefix: "NO-ISSUE"
+
+- package-ecosystem: "docker"
+  directory: "/fulfillment-service"
+  schedule:
+    # Check for updates to container base images every week
+    interval: "weekly"
+    day: "friday"
+    time: "22:00"
+    timezone: "America/Los_Angeles"
+  groups:
+    fulfillment-service-container-images:
+      patterns:
+        - "*"
+  ignore:
+    # go-toolset tags use the Go version (1.x); UBI-versioned tags (10.x)
+    # ship older Go and break go.mod compatibility (see OSAC-3550)
+    - dependency-name: "ubi10/go-toolset"
+      versions: [">= 2"]
+  commit-message:
+    prefix: "NO-ISSUE"
+
+- package-ecosystem: "docker"
+  directory: "/osac-operator"
+  schedule:
+    # Check for updates to container base images every week
+    interval: "weekly"
+    day: "friday"
+    time: "22:00"
+    timezone: "America/Los_Angeles"
+  groups:
+    osac-operator-container-images:
+      patterns:
+        - "*"
+  ignore:
+    # go-toolset tags use the Go version (1.x); UBI-versioned tags (10.x)
+    # ship older Go and break go.mod compatibility (see OSAC-3550)
+    - dependency-name: "ubi10/go-toolset"
+      versions: [">= 2"]
+  commit-message:
+    prefix: "NO-ISSUE"
