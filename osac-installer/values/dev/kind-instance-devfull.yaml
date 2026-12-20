@@ -1,0 +1,60 @@
+global:
+  networking:
+    # Kind dev-full has no external fabric controller. Keep logical tenant
+    # networking, and use the default pod network for local VMs.
+    provisioningEnabled: false
+
+# Kind dev-full overlay -- layered on top of kind-instance.yaml (PROFILE=dev-full).
+#
+# Provider networking is disabled for this Kind profile. VMs use the Tenant
+# namespace and Kind's default pod network with masquerade.
+operator:
+  aap:
+    # configure-awx.sh creates OSAC resources in AWX organization ID 1 (Default).
+    organization: "Default"
+  image:
+    pullPolicy: IfNotPresent
+  controllers:
+    storage: true
+    volume: true
+
+metering:
+  image:
+    pullPolicy: IfNotPresent
+
+# Reuse the local storage registration hook so tenant onboarding provisions a
+# tenant-labeled TopoLVM StorageClass for the existing "local" storage tier.
+lvms:
+  enabled: true
+
+# --- Browser-reachable endpoints (dev-full only) ---
+# dev-full drives the full "create a VM from the UI" flow in a real browser, so
+# the fulfillment API and the OIDC issuer must be reachable *from the host* without
+# any /etc/hosts editing. Any `*.localhost` name resolves to 127.0.0.1 host-side,
+# and CoreDNS rewrites `*.localhost` back to the in-cluster service names, so these
+# names resolve correctly BOTH from the browser (→ gateway on :8443) and in-cluster
+# (→ the real service). The plain `dev`/IT profile keeps the *.svc.cluster.local
+# names (kind-instance.yaml) because its test client uses /etc/hosts.
+#
+# The public and internal API hostnames both use localhost so their TLSRoutes
+# can be reached through the host port mapping. CoreDNS rewrites these names
+# back to the in-cluster Services for controller traffic.
+service:
+  externalHostname: fulfillment-api.osac.localhost
+  internalHostname: fulfillment-internal-api.osac.localhost
+  images:
+    service:
+      pullPolicy: IfNotPresent
+    envoy:
+      pullPolicy: IfNotPresent
+  auth:
+    issuerUrl: https://keycloak.osac.localhost:8443/realms/osac
+
+  idp:
+    url: https://keycloak.osac.localhost:8443
+  vault:
+    keycloakIssuerUrl: "https://keycloak.osac.localhost:8443/realms/osac"
+
+bmf:
+  secretAPI:
+    issuerUrl: https://keycloak.osac.localhost:8443/realms/osac
