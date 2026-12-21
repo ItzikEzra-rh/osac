@@ -1,0 +1,22 @@
+# OpenShift 4.20 Cluster (NICo Bare Metal) catalog item
+# An OpenShift 4.20 cluster on NICo bare metal infrastructure with DGX nodes.
+# Optimized for GPU workloads and high-performance computing.
+
+'@type': type.googleapis.com/osac.private.v1.ClusterCatalogItem
+metadata:
+  name: ocp-4-20-nico-baremetal-cluster
+title: OpenShift 4.20 Cluster (NICo Bare Metal)
+description: An OpenShift 4.20 cluster on NICo bare metal infrastructure with DGX nodes. Optimized for GPU workloads
+  and high-performance computing.
+template:
+  id: osac.templates.ocp_4_20_small_nico
+  tenant: shared
+published: true
+fields:
+  network:
+    pod_cidr:
+      editable:
+        default_value: 10.128.0.0/14
+    service_cidr:
+      editable:
+        default_value: 172.30.0.0/16

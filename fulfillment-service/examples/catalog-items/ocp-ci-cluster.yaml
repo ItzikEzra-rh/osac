@@ -1,0 +1,20 @@
+# CI OpenShift Cluster catalog item
+# A minimal OpenShift 4.17 cluster for CI testing.
+
+'@type': type.googleapis.com/osac.private.v1.ClusterCatalogItem
+metadata:
+  name: ocp-ci-cluster
+title: CI OpenShift Cluster
+description: A minimal OpenShift 4.17 cluster for CI testing with 1 worker node.
+template:
+  id: osac.templates.ocp_ci_small
+  tenant: shared
+published: false
+fields:
+  network:
+    pod_cidr:
+      editable:
+        default_value: 10.128.0.0/14
+    service_cidr:
+      editable:
+        default_value: 172.30.0.0/16
