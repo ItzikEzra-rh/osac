@@ -1,0 +1,31 @@
+# Allowlist: exclude everything, then include only what Containerfiles need.
+*
+
+# Go workspace
+!go.work
+!go.work.sum
+
+# Go components (full source for those that are cross-module dependencies)
+!fulfillment-service/
+!bare-metal-fulfillment-operator/
+!osac-operator/
+!osac-csi-driver/
+!osac-metering/
+!osac-ui/
+
+# osac-aap: ansible-builder execution-environment component, built from a
+# hand-maintained Containerfile (see osac-aap/Containerfile's own header
+# comment) rather than one generated live by a custom Tekton task.
+!osac-aap/
+
+# Shared proto module: every Containerfile now COPYs proto/ for the single
+# generated Go tree at proto/gen/ that all components import.
+!proto/
+
+# Standalone CaaS simulator: allow this module without other integration data.
+!tests/
+tests/*
+!tests/integration/
+tests/integration/*
+!tests/integration/caas/
+tests/integration/caas/go.work.sum

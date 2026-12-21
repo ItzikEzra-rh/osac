@@ -1,0 +1,1115 @@
+/*
+Copyright (c) 2025 Red Hat Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the
+License. You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific
+language governing permissions and limitations under the License.
+*/
+
+package grpcserver
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/http"
+	"os"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+	"google.golang.org/grpc"
+	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/reflection"
+	grpcstatus "google.golang.org/grpc/status"
+	"k8s.io/klog/v2"
+	crlog "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/osac-project/osac/fulfillment-service/internal/auth"
+	"github.com/osac-project/osac/fulfillment-service/internal/auth/jwe"
+	"github.com/osac-project/osac/fulfillment-service/internal/console"
+	"github.com/osac-project/osac/fulfillment-service/internal/database"
+	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
+	"github.com/osac-project/osac/fulfillment-service/internal/kafka"
+	hubscheme "github.com/osac-project/osac/fulfillment-service/internal/kubernetes/scheme"
+	"github.com/osac-project/osac/fulfillment-service/internal/logging"
+	"github.com/osac-project/osac/fulfillment-service/internal/metrics"
+	"github.com/osac-project/osac/fulfillment-service/internal/network"
+	"github.com/osac-project/osac/fulfillment-service/internal/provisioners"
+	"github.com/osac-project/osac/fulfillment-service/internal/recovery"
+	"github.com/osac-project/osac/fulfillment-service/internal/servers"
+	"github.com/osac-project/osac/fulfillment-service/internal/serviceaccounts"
+	"github.com/osac-project/osac/fulfillment-service/internal/services"
+	shtdwn "github.com/osac-project/osac/fulfillment-service/internal/shutdown"
+	"github.com/osac-project/osac/fulfillment-service/internal/startup"
+	"github.com/osac-project/osac/fulfillment-service/internal/trust"
+	"github.com/osac-project/osac/fulfillment-service/internal/validation"
+	"github.com/osac-project/osac/fulfillment-service/internal/vault"
+	"github.com/osac-project/osac/fulfillment-service/internal/version"
+	_ "github.com/osac-project/osac/proto/gen/cleanapi"
+	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
+	publicv1 "github.com/osac-project/osac/proto/gen/osac/public/v1"
+)
+
+// userIDResolver implements auth.UserIDResolver by querying the users DAO.
+type userIDResolver struct {
+	usersDAO *dao.GenericDAO[*privatev1.User]
+}
+
+func (r *userIDResolver) GetID(ctx context.Context, username string) (string, error) {
+	filter := fmt.Sprintf("this.spec.username==%q", username)
+	listResponse, err := r.usersDAO.List().
+		SetFilter(filter).
+		SetLimit(1).
+		Do(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to get user ID: %w", err)
+	}
+	if listResponse.GetSize() == 0 {
+		return "", nil
+	}
+	user := listResponse.GetItems()[0]
+	return user.GetId(), nil
+}
+
+// Cmd creates and returns the `start grpc-server` command.
+func Cmd() *cobra.Command {
+	var err error
+	runner := &runnerContext{}
+	command := &cobra.Command{
+		Use:                   "grpc-server [FLAG...]",
+		Short:                 shortHelp,
+		Long:                  longHelp,
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.NoArgs,
+		RunE:                  runner.run,
+	}
+	flags := command.Flags()
+	network.AddListenerFlags(flags, network.GrpcListenerName, network.DefaultGrpcAddress)
+	network.AddListenerFlags(flags, network.MetricsListenerName, network.DefaultMetricsAddress)
+	database.AddFlags(flags)
+	kafka.AddFlags(flags)
+	flags.StringVar(
+		&runner.args.authType,
+		"grpc-authn-type",
+		"guest",
+		grpcAuthnTypeFlagHelp,
+	)
+	err = flags.MarkDeprecated(
+		"grpc-authn-type",
+		"this flag is ignored, authentication is now always enabled",
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to mark deprecated flag 'grpc-authn-type': %v\n", err)
+		return command
+	}
+	flags.StringVar(
+		&runner.args.externalAuthAddress,
+		"grpc-authn-external-address",
+		"",
+		grpcAuthnExternalAddressFlagHelp,
+	)
+	err = flags.MarkDeprecated(
+		"grpc-authn-external-address",
+		"this flag is ignored, external authentication via Authorino is no longer used",
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to mark deprecated flag 'grpc-authn-external-address': %v\n", err)
+		return command
+	}
+	flags.StringSliceVar(
+		&runner.args.caFiles,
+		"ca-file",
+		[]string{},
+		caFileFlagHelp,
+	)
+	flags.StringVar(
+		&runner.args.kafkaTopicPrefix,
+		"kafka-topic-prefix",
+		servers.DefaultEventTopicPrefix,
+		kafkaTopicPrefixFlagHelp,
+	)
+	flags.StringSliceVar(
+		&runner.args.trustedTokenIssuers,
+		"grpc-authn-trusted-token-issuers",
+		[]string{},
+		grpcAuthnTrustedTokenIssuersFlagHelp,
+	)
+	flags.StringVar(
+		&runner.args.tenancyLogic,
+		"tenancy-logic",
+		"default",
+		tenancyLogicFlagHelp,
+	)
+	err = flags.MarkDeprecated(
+		"tenancy-logic",
+		"this flag is ignored, tenancy logic is now always the default",
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to mark deprecated flag 'tenancy-logic': %v\n", err)
+		return command
+	}
+	flags.StringVar(
+		&runner.args.tokenSignerCrt,
+		"token-signer-crt",
+		"",
+		tokenSignerCrtFlagHelp,
+	)
+	flags.StringVar(
+		&runner.args.tokenSignerKey,
+		"token-signer-key",
+		"",
+		tokenSignerKeyFlagHelp,
+	)
+	flags.StringVar(
+		&runner.args.tokenEncryptionCrt,
+		"token-encryption-crt",
+		"",
+		tokenEncryptionCrtFlagHelp,
+	)
+	flags.StringVar(
+		&runner.args.tokenIssuer,
+		"token-issuer",
+		"",
+		tokenIssuerFlagHelp,
+	)
+	flags.StringSliceVar(
+		&runner.args.emergencyServiceAccounts,
+		"emergency-service-accounts",
+		[]string{
+			"admin",
+			"osac-operator",
+			"osac-operator-controller-manager",
+			"template-publisher",
+		},
+		emergencyServiceAccountsFlagHelp,
+	)
+	flags.BoolVar(
+		&runner.args.networkingProvisioningEnabled,
+		"networking-provisioning-enabled",
+		true,
+		"Value of global.networking.provisioningEnabled: whether OSAC runs provider networking jobs. "+
+			"It can't change after installation.",
+	)
+	flags.StringSliceVar(
+		&runner.args.networkingExcludedIPv4CIDRs,
+		"networking-excluded-ipv4-cidrs",
+		nil,
+		"Value of global.networking.excludedIpv4Cidrs: comma separated canonical IPv4 CIDRs that the "+
+			"provider's infrastructure uses.",
+	)
+	vault.AddBaseFlags(flags)
+	network.AddGrpcKeepaliveFlags(flags)
+	runner.args.services = services.RegisterFlags(flags)
+	return command
+}
+
+// runnerContext contains the data and logic needed to run the `start grpc-server` command.
+type runnerContext struct {
+	logger *slog.Logger
+	flags  *pflag.FlagSet
+	args   struct {
+		caFiles                  []string
+		kafkaTopicPrefix         string
+		authType                 string
+		externalAuthAddress      string
+		trustedTokenIssuers      []string
+		tenancyLogic             string
+		tokenSignerCrt           string
+		tokenSignerKey           string
+		tokenEncryptionCrt       string
+		tokenIssuer              string
+		emergencyServiceAccounts []string
+		vaultBase                vault.BaseConfig
+		services                 *services.Flags
+
+		networkingProvisioningEnabled bool
+		networkingExcludedIPv4CIDRs   []string
+	}
+}
+
+// run runs the `start grpc-server` command.
+func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:gocyclo
+	// Apply service flag defaults and validate (before context creation to avoid cancel leak):
+	c.args.services.EnableAllIfNoneSet(cmd.Flags())
+	if err := c.args.services.Validate(); err != nil {
+		return fmt.Errorf("invalid service flags: %w", err)
+	}
+	excludedIPv4CIDRs, err := servers.ParseExcludedIPv4CIDRs(c.args.networkingExcludedIPv4CIDRs)
+	if err != nil {
+		return fmt.Errorf("invalid --networking-excluded-ipv4-cidrs: %w", err)
+	}
+	networkingSettings := servers.NetworkingSettings{
+		ProvisioningEnabled: c.args.networkingProvisioningEnabled,
+		ExcludedIPv4CIDRs:   excludedIPv4CIDRs,
+		BareMetalEnabled:    c.args.services.BMaaS,
+	}
+
+	// Get the context and create a cancellable version:
+	ctx, cancel := context.WithCancel(cmd.Context())
+
+	// Get the dependencies from the context:
+	c.logger = logging.LoggerFromContext(ctx)
+	c.logger.InfoContext(ctx, "Service enablement",
+		slog.Any("enabled", c.args.services.EnabledServices()),
+	)
+
+	// Configure the Kubernetes libraries to use the logger:
+	logrLogger := logr.FromSlogHandler(c.logger.Handler())
+	crlog.SetLogger(logrLogger)
+	klog.SetLogger(logrLogger)
+
+	// Save the flags:
+	c.flags = cmd.Flags()
+
+	// Prepare the metrics registerer:
+	metricsRegisterer := prometheus.DefaultRegisterer
+
+	// Create the shutdown sequence triggered by typical stop signals:
+	c.logger.InfoContext(ctx, "Creating shutdown sequence")
+	shutdown, err := shtdwn.NewSequence().
+		SetLogger(c.logger).
+		AddSignals(syscall.SIGTERM, syscall.SIGINT).
+		AddContext("context", 0, cancel).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create shutdown sequence: %w", err)
+	}
+
+	// Load the trusted CA certificates:
+	caPool, err := trust.NewCertPool().
+		SetLogger(c.logger).
+		AddSystemFiles(true).
+		AddKubernetesFiles(true).
+		AddFiles(c.args.caFiles...).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to load trusted CA certificates: %w", err)
+	}
+
+	// Read the vault flags:
+	c.args.vaultBase, err = vault.BaseConfigFromFlags(c.flags)
+	if err != nil {
+		return fmt.Errorf("failed to read vault flags: %w", err)
+	}
+
+	// Set up vault:
+	if err = vault.ValidateBaseConfig(c.args.vaultBase); err != nil {
+		return fmt.Errorf("invalid vault configuration: %w", err)
+	}
+	c.logger.InfoContext(ctx, "Performing vault health check")
+	vaultCaPool := caPool
+	if c.args.vaultBase.CaCertFile != "" {
+		vaultCaPool, err = trust.NewCertPool().
+			SetLogger(c.logger).
+			AddSystemFiles(true).
+			AddKubernetesFiles(true).
+			AddFiles(c.args.caFiles...).
+			AddFile(c.args.vaultBase.CaCertFile).
+			Build()
+		if err != nil {
+			return fmt.Errorf("failed to load vault CA certificates: %w", err)
+		}
+	}
+	healthChecker, healthErr := vault.NewHealthChecker().
+		SetLogger(c.logger).
+		SetAddress(c.args.vaultBase.Endpoint).
+		SetCaPool(vaultCaPool).
+		Build()
+	if healthErr != nil {
+		return fmt.Errorf("failed to create Vault health checker: %w", healthErr)
+	}
+	healthCheckCtx, cancelHealthCheck := context.WithTimeout(ctx, 10*time.Second)
+	healthErr = healthChecker.Check(healthCheckCtx)
+	cancelHealthCheck()
+	if healthErr != nil {
+		c.logger.ErrorContext(ctx, "Vault health check failed",
+			slog.String("error", healthErr.Error()),
+		)
+	}
+
+	tenantTokenSource, tokenErr := vault.NewServiceTenantTokenSourceFromConfig(
+		c.logger, c.args.vaultBase, vaultCaPool,
+	)
+	if tokenErr != nil {
+		return fmt.Errorf("failed to create service tenant token source: %w", tokenErr)
+	}
+
+	secretStore, err := vault.NewVaultSecretStore().
+		SetLogger(c.logger).
+		SetAddress(c.args.vaultBase.Endpoint).
+		SetTokenSource(tenantTokenSource).
+		SetParentNamespace(c.args.vaultBase.Namespace).
+		SetKVMountPath(c.args.vaultBase.KVMountPath).
+		SetCaPool(vaultCaPool).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create vault secret store: %w", err)
+	}
+
+	// Create the Kafka configuration:
+	c.logger.InfoContext(ctx, "Creating Kafka configuration")
+	kafkaTool, err := kafka.NewTool().
+		SetLogger(c.logger).
+		SetFlags(c.flags).
+		SetCAPool(caPool).
+		Build()
+	if err != nil {
+		return err
+	}
+	kafkaConfig := kafkaTool.Config()
+	kafkaBrokers := kafkaTool.Brokers()
+
+	// Wait till the database is available:
+	dbTool, err := database.NewTool().
+		SetLogger(c.logger).
+		SetFlags(c.flags).
+		Build()
+	if err != nil {
+		return err
+	}
+	c.logger.InfoContext(ctx, "Waiting for database")
+	err = dbTool.Wait(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Run the migrations:
+	c.logger.InfoContext(ctx, "Running database migrations")
+	err = dbTool.Migrate(ctx, math.MaxUint)
+	if err != nil {
+		return err
+	}
+
+	// Create the database connection pool:
+	c.logger.InfoContext(ctx, "Creating database connection pool")
+	dbPool, err := dbTool.Pool(ctx)
+	if err != nil {
+		return err
+	}
+	shutdown.AddDatabasePool("database", 0, dbPool)
+
+	// Compare the installation settings with the ones stored at the first start, and refuse to start on a change
+	// that the installation doesn't support:
+	c.logger.InfoContext(ctx, "Checking installation settings")
+	err = startup.CheckInstallationSettings(ctx, c.logger, dbPool, startup.InstallationSettings{
+		ProvisioningEnabled: networkingSettings.ProvisioningEnabled,
+		EnabledServices:     c.args.services.EnabledServices(),
+		Release:             version.Get(),
+		ExcludedIPv4CIDRs:   networkingSettings.ExcludedIPv4CIDRs,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Create the network listener:
+	listener, err := network.NewListener().
+		SetLogger(c.logger).
+		SetFlags(c.flags, network.GrpcListenerName).
+		Build()
+	if err != nil {
+		return err
+	}
+
+	// Prepare the logging interceptor:
+	c.logger.InfoContext(ctx, "Creating logging interceptor")
+	loggingInterceptor, err := logging.NewInterceptor().
+		SetLogger(c.logger).
+		SetFlags(c.flags).
+		Build()
+	if err != nil {
+		return err
+	}
+
+	// Prepare the validation interceptor:
+	c.logger.InfoContext(ctx, "Creating validation interceptor")
+	validationInterceptor, err := validation.NewProtovalidateInterceptor().
+		SetLogger(c.logger).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create validation interceptor: %w", err)
+	}
+
+	// Create metadata fetchers for project and project membership authorization.
+	metadataFetcher, err := dao.NewMetadataFetcher().
+		SetLogger(c.logger).
+		SetTable("projects").
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create metadata fetcher: %w", err)
+	}
+	pmMetadataFetcher, err := dao.NewMetadataFetcher().
+		SetLogger(c.logger).
+		SetTable("project_memberships").
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create project membership metadata fetcher: %w", err)
+	}
+
+	// Prepare the authentication interceptor:
+	c.logger.InfoContext(ctx, "Creating JWKS cache")
+	jwksCache, err := auth.NewJwksCache().
+		SetLogger(c.logger).
+		SetCaPool(caPool).
+		AddIssuers(c.args.trustedTokenIssuers...).
+		AddKubernetesIssuer(true).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create JWKS cache: %w", err)
+	}
+	c.logger.InfoContext(ctx, "Creating JWT validator")
+	jwtValidator, err := auth.NewJwtValidator().
+		SetLogger(c.logger).
+		SetJwksCache(jwksCache).
+		SetExpirationLeeway(5 * time.Second).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create JWT validator: %w", err)
+	}
+	c.logger.InfoContext(ctx, "Creating authentication interceptor")
+	authnInterceptor, err := auth.NewGrpcAuthnInterceptor().
+		SetLogger(c.logger).
+		SetJwtValidator(jwtValidator).
+		AddAnonymousMethodRegex(anonymousMethodsRegex).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create authentication interceptor: %w", err)
+	}
+
+	// Create the tenancy logic (needed by both authz interceptor and DAO):
+	c.logger.InfoContext(
+		ctx,
+		"Creating tenancy logic",
+		slog.String("type", c.args.tenancyLogic),
+	)
+	var tenancyLogic auth.TenancyLogic
+	tenancyLogic, err = auth.NewDefaultTenancyLogic().
+		SetLogger(c.logger).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create default tenancy logic: %w", err)
+	}
+
+	// Create the authorization evaluator:
+	evaluator, err := auth.NewEvaluator().
+		AddEmergencyServiceAccounts(c.args.emergencyServiceAccounts).
+		SetManagedServiceAccountResolver(serviceaccounts.ResolveAuthorization).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create authorization evaluator: %w", err)
+	}
+
+	// Prepare the authorization interceptor:
+	c.logger.InfoContext(ctx, "Creating Rego authorization interceptor")
+	authzInterceptor, err := auth.NewGrpcAuthzInterceptor().
+		SetLogger(c.logger).
+		AddAnonymousMethodRegex(anonymousMethodsRegex).
+		SetMetadataFetcher(metadataFetcher).
+		SetProjectMembershipMetadataFetcher(pmMetadataFetcher).
+		SetEvaluator(evaluator).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create Rego authorization interceptor: %w", err)
+	}
+
+	// Create the private attribution logic:
+	c.logger.InfoContext(ctx, "Creating private attribution logic")
+	privateAttributionLogic, err := auth.NewSystemAttributionLogic().
+		SetLogger(c.logger).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create system attribution logic: %w", err)
+	}
+
+	// Create the private users server:
+	c.logger.InfoContext(ctx, "Creating private users server")
+	privateUsersServer, err := servers.NewPrivateUsersServer().
+		SetLogger(c.logger).
+		SetAttributionLogic(privateAttributionLogic).
+		SetTenancyLogic(tenancyLogic).
+		SetMetricsRegisterer(metricsRegisterer).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create private users server: %w", err)
+	}
+
+	// Create the user provisioner:
+	c.logger.InfoContext(ctx, "Creating user provisioner for JIT provisioning")
+	userProvisioner, err := provisioners.NewUserProvisioner().
+		SetLogger(c.logger).
+		SetUsersServer(privateUsersServer).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create user provisioner: %w", err)
+	}
+
+	c.logger.InfoContext(ctx, "Creating JIT provisioning interceptor")
+	jitProvisioningInterceptor, err := auth.NewGrpcJitProvisioningInterceptor().
+		SetLogger(c.logger).
+		SetProvisioner(userProvisioner).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create JIT provisioning interceptor: %w", err)
+	}
+
+	// Prepare the reference validation interceptor:
+	c.logger.InfoContext(ctx, "Creating reference validation interceptor")
+	referenceValidator, err := newReferenceValidator(c.logger, tenancyLogic, metricsRegisterer)
+	if err != nil {
+		return err
+	}
+
+	// Prepare the transactions manager:
+	c.logger.InfoContext(ctx, "Creating transactions manager")
+	txManager, err := database.NewTxManager().
+		SetLogger(c.logger).
+		SetPool(dbPool).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create transactions manager: %w", err)
+	}
+
+	// Prepare the panic interceptor:
+	c.logger.InfoContext(ctx, "Creating panic interceptor")
+	panicInterceptor, err := recovery.NewGrpcPanicInterceptor().
+		SetLogger(c.logger).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create panic interceptor: %w", err)
+	}
+
+	// Prepare the metrics interceptor:
+	c.logger.InfoContext(ctx, "Creating metrics interceptor")
+	metricsInterceptor, err := metrics.NewGrpcInterceptor().
+		SetSubsystem("inbound").
+		SetRegisterer(metricsRegisterer).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create metrics interceptor: %w", err)
+	}
+
+	// Prepare the transactions interceptor:
+	c.logger.InfoContext(ctx, "Creating transactions interceptor")
+	txInterceptor, err := database.NewTxInterceptor().
+		SetLogger(c.logger).
+		SetManager(txManager).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create transactions interceptor: %w", err)
+	}
+
+	// Read gRPC keepalive configuration:
+	keepaliveConfig, err := network.GrpcKeepaliveConfigFromFlags(c.flags)
+	if err != nil {
+		return fmt.Errorf("failed to read gRPC keepalive configuration: %w", err)
+	}
+
+	// Create the disabled-service request counter and handler:
+	disabledServiceHandler, err := NewDisabledServiceHandler().
+		SetDisabledServices(buildDisabledServiceMap(c.args.services)).
+		SetMetricsRegisterer(metricsRegisterer).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create disabled-service handler: %w", err)
+	}
+
+	// Create the gRPC server:
+	c.logger.InfoContext(ctx, "Creating gRPC server")
+	grpcServer := grpc.NewServer(
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    keepaliveConfig.Time,
+			Timeout: keepaliveConfig.Timeout,
+		}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             keepaliveConfig.MinTime,
+			PermitWithoutStream: true,
+		}),
+		grpc.InTapHandle(disabledServiceHandler),
+		grpc.ChainUnaryInterceptor(
+			panicInterceptor.UnaryServer,
+			metricsInterceptor.UnaryServer,
+			loggingInterceptor.UnaryServer,
+			validationInterceptor.UnaryServer,
+			txInterceptor.UnaryServer,
+			authnInterceptor.UnaryServer,
+			authzInterceptor.UnaryServer,
+			jitProvisioningInterceptor.UnaryServer,
+			referenceValidator.UnaryServer,
+		),
+		grpc.ChainStreamInterceptor(
+			panicInterceptor.StreamServer,
+			metricsInterceptor.StreamServer,
+			loggingInterceptor.StreamServer,
+			validationInterceptor.StreamServer,
+			authnInterceptor.StreamServer,
+			authzInterceptor.StreamServer,
+			jitProvisioningInterceptor.StreamServer,
+			referenceValidator.StreamServer,
+		),
+	)
+	shutdown.AddGrpcServer(network.GrpcListenerName, 0, grpcServer)
+
+	// Register the reflection server:
+	c.logger.InfoContext(ctx, "Registering gRPC reflection server")
+	reflection.RegisterV1(grpcServer)
+
+	// Register the health server:
+	c.logger.InfoContext(ctx, "Registering gRPC health server")
+	healthServer := health.NewServer()
+	healthv1.RegisterHealthServer(grpcServer, healthServer)
+
+	// Create the users DAO for user ID resolution in attribution:
+	c.logger.InfoContext(ctx, "Creating users DAO for attribution")
+	usersDAO, err2 := dao.NewGenericDAO[*privatev1.User]().
+		SetLogger(c.logger).
+		SetTableName("users").
+		SetTenancyLogic(tenancyLogic).
+		Build()
+	if err2 != nil {
+		return fmt.Errorf("failed to create users DAO: %w", err2)
+	}
+
+	// Create user ID resolver implementation:
+	userIDResolver := &userIDResolver{usersDAO: usersDAO}
+
+	// Create the public attribution logic:
+	c.logger.InfoContext(ctx, "Creating public attribution logic")
+	publicAttributionLogic, err := auth.NewDefaultAttributionLogic().
+		SetLogger(c.logger).
+		SetUserIDResolver(userIDResolver).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create public attribution logic: %w", err)
+	}
+
+	// Resolve the billing provider once; this makes no provider call:
+	billingProvider := newBillingProvider(os.Getenv, os.ReadFile, c.logger)
+
+	// Create the billing provider statuses servers:
+	c.logger.InfoContext(ctx, "Creating billing provider statuses servers")
+	privateBillingProviderStatusesServer, err := servers.NewPrivateBillingProviderStatusesServer().
+		SetLogger(c.logger).
+		SetProvider(billingProvider).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create private billing provider statuses server: %w", err)
+	}
+	billingProviderStatusesServer, err := servers.NewBillingProviderStatusesServer().
+		SetLogger(c.logger).
+		SetDelegate(privateBillingProviderStatusesServer).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create public billing provider statuses server: %w", err)
+	}
+	// The public and private services share the same private server so that they report the same last successful
+	// check.
+	// filterable-resource-exempt: singleton status read, no List RPC or CEL filter field
+	publicv1.RegisterBillingProviderStatusesServer(grpcServer, billingProviderStatusesServer)
+	// filterable-resource-exempt: singleton status read, no List RPC or CEL filter field
+	privatev1.RegisterBillingProviderStatusesServer(grpcServer, privateBillingProviderStatusesServer)
+
+	// Create the capabilities servers:
+	c.logger.InfoContext(ctx, "Creating capabilities servers")
+	capabilitiesServer, err := servers.NewCapabilitiesServer().
+		SetLogger(c.logger).
+		SetServiceFlags(c.args.services).
+		AddAutnTrustedTokenIssuers(c.args.trustedTokenIssuers...).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create public capabilities server: %w", err)
+	}
+	// filterable-resource-exempt: static introspection endpoint, no List RPC or CEL filter field
+	publicv1.RegisterCapabilitiesServer(grpcServer, capabilitiesServer)
+	privateCapabilitiesServer, err := servers.NewPrivateCapabilitiesServer().
+		SetLogger(c.logger).
+		SetServiceFlags(c.args.services).
+		SetNetworkingProvisioningEnabled(networkingSettings.ProvisioningEnabled).
+		AddAuthnTrustedTokenIssuers(c.args.trustedTokenIssuers...).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create private capabilities server: %w", err)
+	}
+	// filterable-resource-exempt: static introspection endpoint, no List RPC or CEL filter field
+	privatev1.RegisterCapabilitiesServer(grpcServer, privateCapabilitiesServer)
+	// filterable-resource-exempt: installation settings has only a Get RPC, with no CEL filter field
+	privatev1.RegisterInstallationSettingsServer(grpcServer, &installationSettingsServer{store: dbPool})
+
+	// Create the runtime scheme for typed OSAC API objects:
+	hubScheme, err := hubscheme.NewHub()
+	if err != nil {
+		return fmt.Errorf("failed to create hub scheme: %w", err)
+	}
+
+	// Create the tier resolver for the volumes server. The resolver looks up a
+	// StorageTier by name and returns the first backend association.
+	storageTiersDAO, err := dao.NewGenericDAO[*privatev1.StorageTier]().
+		SetLogger(c.logger).
+		SetTenancyLogic(tenancyLogic).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create storage tiers DAO: %w", err)
+	}
+	storageBackendsDAO, err := dao.NewGenericDAO[*privatev1.StorageBackend]().
+		SetLogger(c.logger).
+		SetTenancyLogic(tenancyLogic).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create storage backends DAO: %w", err)
+	}
+	tierResolver := newDAOTierResolver(storageTiersDAO, storageBackendsDAO)
+
+	// Register all filterable resources' public and private servers:
+	resourceServers, err := RegisterResourceServers(ctx, grpcServer, ResourceServerDeps{
+		Logger:                  c.logger,
+		PrivateAttributionLogic: privateAttributionLogic,
+		PublicAttributionLogic:  publicAttributionLogic,
+		TenancyLogic:            tenancyLogic,
+		MetricsRegisterer:       metricsRegisterer,
+		HubScheme:               hubScheme,
+		SecretStore:             secretStore,
+		TierResolver:            tierResolver,
+		PrivateUsersServer:      privateUsersServer,
+		Services:                c.args.services,
+		NetworkingSettings:      networkingSettings,
+	})
+	if err != nil {
+		return err
+	}
+	privateHubsServer := resourceServers.PrivateHubsServer
+	privateComputeInstancesServer := resourceServers.PrivateComputeInstancesServer
+	privateSecretsServer := resourceServers.PrivateSecretsServer
+
+	// Create the token sealer (sign + encrypt infrastructure):
+	c.logger.InfoContext(ctx, "Creating token sealer")
+	tokenSealer, err := jwe.NewSealer().
+		SetLogger(c.logger).
+		SetSigningCertFile(c.args.tokenSignerCrt).
+		SetSigningKeyFile(c.args.tokenSignerKey).
+		SetEncryptionCertFile(c.args.tokenEncryptionCrt).
+		SetIssuer(c.args.tokenIssuer).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create token sealer: %w", err)
+	}
+
+	// Wrap the token sealer for console-specific ticket claim mapping:
+	ticketSealer := console.NewTicketSealer(tokenSealer)
+
+	// Create the JSON Web Key Set server (serves JWKS at /.well-known/jwks.json):
+	c.logger.InfoContext(ctx, "Creating JSON Web Key Set server")
+	jsonWebKeySetServer, err := servers.NewJsonWebKeySetServer().
+		SetLogger(c.logger).
+		SetSealer(tokenSealer).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create JSON Web Key Set server: %w", err)
+	}
+	// filterable-resource-exempt: singleton JWKS fetch, no List RPC or CEL filter field
+	publicv1.RegisterJsonWebKeySetServer(grpcServer, jsonWebKeySetServer)
+
+	if c.args.services.VMaaS {
+		// Build the console target resolver (lookup/policy only):
+		hubLookup := servers.NewPrivateServerHubLookup(privateHubsServer, privateSecretsServer)
+		consoleResolver, err := servers.NewConsoleTargetResolver().
+			SetLogger(c.logger).
+			SetComputeInstanceLookup(servers.NewPrivateServerCILookup(privateComputeInstancesServer)).
+			SetHubLookup(hubLookup).
+			SetHubClientFactory(servers.NewDefaultHubClientFactory(hubScheme)).
+			Build()
+		if err != nil {
+			return fmt.Errorf("failed to create console target resolver: %w", err)
+		}
+
+		// Build the console session service (orchestration):
+		sessionService, err := console.NewSessionService().
+			SetLogger(c.logger).
+			SetResolver(consoleResolver).
+			SetSealer(ticketSealer).
+			Build()
+		if err != nil {
+			return fmt.Errorf("failed to create console session service: %w", err)
+		}
+
+		// Create the console sessions server (thin adapter):
+		c.logger.InfoContext(ctx, "Creating console server")
+		consoleServer, err := servers.NewConsoleServer().
+			SetLogger(c.logger).
+			SetSessionService(sessionService).
+			Build()
+		if err != nil {
+			return fmt.Errorf("failed to create console server: %w", err)
+		}
+		// filterable-resource-exempt: session/action RPC, no List RPC or CEL filter field; also depends on
+		// privateHubsServer/privateComputeInstancesServer from RegisterResourceServers, so it must be built after
+		publicv1.RegisterConsoleSessionsServer(grpcServer, consoleServer)
+	}
+
+	// Create the self subject access reviews servers:
+	c.logger.InfoContext(ctx, "Creating self subject access reviews server")
+	selfSubjectAccessReviewsServer, err := servers.NewSelfSubjectAccessReviewsServer().
+		SetLogger(c.logger).
+		SetEvaluator(evaluator).
+		SetTenancyLogic(tenancyLogic).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create self subject access reviews server: %w", err)
+	}
+	// filterable-resource-exempt: create-only permission check API, no List RPC or CEL filter field
+	publicv1.RegisterSelfSubjectAccessReviewsServer(grpcServer, selfSubjectAccessReviewsServer)
+
+	c.logger.InfoContext(ctx, "Creating private self subject access reviews server")
+	privateSelfSubjectAccessReviewsServer, err := servers.NewPrivateSelfSubjectAccessReviewsServer().
+		SetLogger(c.logger).
+		SetEvaluator(evaluator).
+		SetTenancyLogic(tenancyLogic).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create private self subject access reviews server: %w", err)
+	}
+	// filterable-resource-exempt: create-only permission check API, no List RPC or CEL filter field
+	privatev1.RegisterSelfSubjectAccessReviewsServer(grpcServer, privateSelfSubjectAccessReviewsServer)
+
+	// Create the events server:
+	c.logger.InfoContext(ctx, "Creating events server")
+	eventsServer, err := servers.NewEventsServer().
+		SetLogger(c.logger).
+		SetKafkaConfig(kafkaConfig).
+		SetKafkaBrokers(kafkaBrokers...).
+		SetKafkaTopicPrefix(c.args.kafkaTopicPrefix).
+		SetTenancyLogic(tenancyLogic).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create events server: %w", err)
+	}
+	shutdown.AddFunction("events", 0, func(context.Context) error {
+		return eventsServer.Close()
+	})
+	// filterable-resource-exempt: streaming Watch RPC, no List RPC or CEL filter field
+	publicv1.RegisterEventsServer(grpcServer, eventsServer)
+
+	// Create the private events server:
+	c.logger.InfoContext(ctx, "Creating private events server")
+	privateEventsServer, err := servers.NewPrivateEventsServer().
+		SetLogger(c.logger).
+		SetKafkaConfig(kafkaConfig).
+		SetKafkaBrokers(kafkaBrokers...).
+		SetKafkaTopicPrefix(c.args.kafkaTopicPrefix).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create private events server: %w", err)
+	}
+	shutdown.AddFunction("private events", 0, func(context.Context) error {
+		return privateEventsServer.Close()
+	})
+	// filterable-resource-exempt: streaming Watch RPC, no List RPC or CEL filter field
+	privatev1.RegisterEventsServer(grpcServer, privateEventsServer)
+
+	// Create the metrics listener:
+	c.logger.InfoContext(ctx, "Creating metrics listener")
+	metricsListener, err := network.NewListener().
+		SetLogger(c.logger).
+		SetFlags(c.flags, network.MetricsListenerName).
+		Build()
+	if err != nil {
+		return fmt.Errorf("failed to create metrics listener: %w", err)
+	}
+
+	// Start the metrics server:
+	c.logger.InfoContext(
+		ctx,
+		"Starting metrics server",
+		slog.String("address", metricsListener.Addr().String()),
+	)
+	metricsServer := &http.Server{
+		Addr:              metricsListener.Addr().String(),
+		Handler:           promhttp.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	shutdown.AddHttpServer(network.MetricsListenerName, 0, metricsServer)
+	go func() {
+		err := metricsServer.Serve(metricsListener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			c.logger.ErrorContext(
+				ctx,
+				"Metrics server failed",
+				slog.Any("error", err),
+			)
+		}
+	}()
+
+	// Start serving:
+	c.logger.InfoContext(
+		ctx,
+		"Start serving",
+		slog.String("address", listener.Addr().String()),
+	)
+	go func() {
+		err := grpcServer.Serve(listener)
+		if err != nil {
+			c.logger.ErrorContext(
+				ctx,
+				"gRPC server failed",
+				slog.Any("error", err),
+			)
+		}
+	}()
+
+	// Keep running till the shutdown sequence finishes:
+	c.logger.InfoContext(ctx, "Waiting for shutdown to sequence to complete")
+	return shutdown.Wait()
+}
+
+// anonymousMethodsRegex is regular expression for the methods that are considered public, including the capabilities,
+// JWKS, and health methods. These will skip authentication and authorization. gRPC reflection requires a valid JWT
+// and is authorized separately in authz.rego.
+const anonymousMethodsRegex = `^/(osac\.public\.v1\.(Capabilities/|JsonWebKeySet/)|grpc\.health\.).*$`
+
+const shortHelp = `Starts the gRPC server`
+
+const longHelp = `
+Starts the gRPC server.
+`
+
+const grpcAuthnTypeFlagHelp = `
+_TYPE_ - **Deprecated and ignored.** The service now always uses
+the built-in JWKS authentication and Rego authorization. This flag
+is accepted for backward compatibility but has no effect.
+ auth service.`
+
+const grpcAuthnExternalAddressFlagHelp = `
+_ADDRESS_ - **Deprecated and ignored.** External authentication via
+Authorino is no longer used. The service now validates JWT tokens
+directly using JWKS endpoints discovered from the trusted token
+issuers. This flag is accepted for backward compatibility but has
+no effect.
+`
+
+const caFileFlagHelp = `
+_FILE_ - Files or directories containing trusted CA certificates in PEM format. Used for TLS connections to the external
+services.
+`
+
+const kafkaTopicPrefixFlagHelp = `
+_PREFIX_ - Prefix of the Kafka topics that contain fulfillment events.
+`
+
+const grpcAuthnTrustedTokenIssuersFlagHelp = `
+_ISSUERS_ - Comma separated list of token issuers that
+are advertised as trusted by the gRPC server.
+`
+
+const tenancyLogicFlagHelp = `
+_LOGIC_ - **Deprecated and ignored.** The service now always uses the default tenancy logic.
+`
+
+const tokenSignerCrtFlagHelp = `
+_FILE_ - Path to the PEM-encoded signing certificate used to sign
+JWT tokens issued by this server.
+`
+
+const tokenSignerKeyFlagHelp = `
+_FILE_ - Path to the PEM-encoded private key used to sign
+JWT tokens issued by this server.
+`
+
+const tokenEncryptionCrtFlagHelp = `
+_FILE_ - Path to the PEM-encoded encryption certificate (public key)
+of the token recipient. Used to encrypt the JWE envelope of issued tokens.
+`
+
+const tokenIssuerFlagHelp = `
+_URL_ - Issuer URL for JWT tokens. Used as the iss claim. Token
+consumers derive the JWKS endpoint as <issuer>/.well-known/jwks.json.
+`
+
+func newDAOTierResolver(
+	tiersDAO *dao.GenericDAO[*privatev1.StorageTier],
+	backendsDAO *dao.GenericDAO[*privatev1.StorageBackend],
+) servers.TierResolverFunc {
+	return func(ctx context.Context, tierName string) (*servers.TierResolution, error) {
+		filter := fmt.Sprintf("this.metadata.name == %s", strconv.Quote(tierName))
+		listResp, err := tiersDAO.List().
+			SetFilter(filter).
+			SetLimit(1).
+			Do(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to look up storage tier %q: %w", tierName, err)
+		}
+		items := listResp.GetItems()
+		if len(items) == 0 {
+			return nil, grpcstatus.Errorf(grpccodes.NotFound, "storage tier %q not found", tierName)
+		}
+		// Hold a shared tier lock through Volume insertion in the same request
+		// transaction. Concurrent creates can share it, while deletion must wait
+		// until their Volume references are committed or rolled back.
+		locked, err := tiersDAO.Get().SetId(items[0].GetId()).SetShareLock(true).Do(ctx)
+		if err != nil {
+			var notFound *dao.ErrNotFound
+			if errors.As(err, &notFound) {
+				return nil, grpcstatus.Errorf(grpccodes.NotFound, "storage tier %q not found", tierName)
+			}
+			return nil, fmt.Errorf("failed to lock storage tier %q: %w", tierName, err)
+		}
+		tier := locked.GetObject()
+		if tier.GetMetadata().GetDeletionTimestamp() != nil {
+			return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "storage tier %q is being deleted", tierName)
+		}
+
+		if tier.GetStatus().GetState() != privatev1.StorageTierState_STORAGE_TIER_STATE_ACTIVE {
+			return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "storage tier %q is not active", tierName)
+		}
+
+		backends := tier.GetSpec().GetBackends()
+		if len(backends) == 0 {
+			return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition,
+				"storage tier %q has no backend associations", tierName)
+		}
+
+		selected := backends[0]
+		backendID := selected.GetBackendId()
+
+		// Volume.status.provider (and the CSI vendor routing context downstream)
+		// identifies the vendor routing target, not this specific StorageBackend row, so
+		// it must carry the backend's provider (e.g. "vast") rather than its
+		// server-generated id -- osac-csi-driver's --vendor-controllers and
+		// --vendor-sockets maps are keyed by provider, set once in the Helm
+		// chart, long before any StorageBackend id exists.
+		backendResp, err := backendsDAO.Get().SetId(backendID).Do(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to look up storage backend %q: %w", backendID, err)
+		}
+		backend := backendResp.GetObject()
+		if backend == nil {
+			return nil, grpcstatus.Errorf(grpccodes.NotFound, "storage backend %q not found", backendID)
+		}
+
+		return &servers.TierResolution{
+			Provider: backend.GetSpec().GetProvider(),
+			Protocol: tier.GetSpec().GetProtocol(),
+		}, nil
+	}
+}
+
+const emergencyServiceAccountsFlagHelp = `
+_NAMES_ - Comma-separated list of Kubernetes service account names that are allowed to access the private API with
+administrator permissions. These are intended only for emergency situations, for example when the regular authentication
+mechanisms are not working. The service accounts are expected to be in the namespace where the service is deployed.
+`

@@ -1,0 +1,66 @@
+# Non-sensitive seed values for the VMaaS UI tests.
+#
+# Direct Playwright commands use OSAC_UI_BASE_URL and the OSAC_ADMIN_* variables;
+# run-ui-e2e.sh accepts the deployment credentials as command-line parameters.
+
+tenant_name: 'tenant-item-e2e'
+# The break-glass password is replaced with tenant_password, or tenant_name
+# when tenant_password is not set.
+
+catalog:
+  name: 'catalog-item-e2e'
+  # The UI displays the template metadata.name, not its resource ID.
+  template: 'ocp-virt-vm'
+  description: 'Catalog item created through the UI for E2E testing.'
+  type: 'Virtual Machine'
+  status: 'Live'
+  usage: 'Global public'
+  fields:
+    instance_type:
+      name: 'instance-type-e2e'
+    boot_disk:
+      size_gib: 80
+    disk_image:
+      name: 'disk-image-e2e'
+
+instance_type:
+  name: 'instance-type-e2e'
+  description: 'Instance type created by e2e test'
+  vcpus: 4
+  memory_gib: 8
+
+# The resize flow creates this target type after the VM is created and removes
+# it in the project's teardown.
+resize_instance_type:
+  name: 'resize-target-e2e'
+  description: 'Resize target instance type created by e2e test'
+  vcpus: 6
+  memory_gib: 12
+
+# Mixed-direction resize target: more vCPUs and less memory than the base type.
+resize_cpu_up_memory_down_instance_type:
+  name: 'resize-mixed-e2e'
+  description: 'Resize target with increased CPU and decreased memory'
+  vcpus: 5
+  memory_gib: 4
+
+disk_image:
+  # The runner appends --instance to resource names for isolated runs.
+  name: 'disk-image-e2e'
+  source_type: 'Registry'
+  source_ref: 'quay.io/containerdisks/fedora:41'
+  guest_os_family: 'Linux'
+  architectures:
+    - 'amd64'
+  scope: 'Global'
+
+storage_tier:
+  name: 'storage-tier-e2e'
+  description: 'Storage tier created by e2e test'
+  backend: 'local'
+  protocol: 'Block'
+
+lifecycle_actions:
+  - 'Deprecate'
+  - 'Obsolete'
+  - 'Reactivate'

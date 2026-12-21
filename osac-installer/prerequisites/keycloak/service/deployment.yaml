@@ -1,0 +1,202 @@
+#
+# Copyright (c) 2025 Red Hat Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+#
+# Prerequisite: create the keycloak-admin-credentials secret before applying, e.g.:
+#   oc create secret generic keycloak-admin-credentials -n keycloak \
+#     --from-literal=admin-username=<your-admin-username> \
+#     --from-literal=admin-password=<your-admin-password> \
+#     --from-literal=default-user-password=<your-default-user-password>
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: keycloak-service
+  template:
+    metadata:
+      labels:
+        app: keycloak-service
+    spec:
+      serviceAccountName: keycloak-service
+      volumes:
+      - name: realm-raw
+        configMap:
+          name: keycloak-realm
+      - name: realm
+        emptyDir: {}
+      - name: database-client-cert
+        secret:
+          secretName: keycloak-database-client-cert
+      - name: tls-cert
+        secret:
+          secretName: keycloak-tls-cert
+      initContainers:
+      - name: wait-for-database
+        image: quay.io/sclorg/postgresql-18-c10s:c10s
+        imagePullPolicy: IfNotPresent
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -e
+          until pg_isready --host keycloak-database --timeout 1; do
+            sleep 1
+          done
+      - name: resolve-realm-secrets
+        image: quay.io/openshift/origin-cli:4.21
+        imagePullPolicy: IfNotPresent
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -e
+          if ! oc get secret keycloak-client-secrets > /dev/null 2>&1; then
+            echo "generating osac-controller/osac-admin/osac-csi-driver client secrets"
+            oc create secret generic keycloak-client-secrets \
+              --from-literal=osac-controller="$(openssl rand -base64 18)" \
+              --from-literal=osac-admin="$(openssl rand -base64 18)" \
+              --from-literal=osac-csi-driver="$(openssl rand -base64 18)"
+          elif ! oc get secret keycloak-client-secrets -o jsonpath='{.data.osac-csi-driver}' | grep -q .; then
+            echo "patching keycloak-client-secrets to add osac-csi-driver key"
+            CSI_DRIVER_NEW=$(openssl rand -base64 18)
+            oc patch secret keycloak-client-secrets \
+              -p "{\"data\":{\"osac-csi-driver\":\"$(printf '%s' "${CSI_DRIVER_NEW}" | base64 -w0)\"}}"
+          fi
+          CONTROLLER_SECRET=$(oc get secret keycloak-client-secrets -o jsonpath='{.data.osac-controller}' | base64 -d)
+          ADMIN_SECRET=$(oc get secret keycloak-client-secrets -o jsonpath='{.data.osac-admin}' | base64 -d)
+          CSI_DRIVER_SECRET=$(oc get secret keycloak-client-secrets -o jsonpath='{.data.osac-csi-driver}' | base64 -d)
+          [[ -n "${CONTROLLER_SECRET}" && -n "${ADMIN_SECRET}" && -n "${CSI_DRIVER_SECRET}" ]] || { echo "ERROR: keycloak-client-secrets is missing osac-controller, osac-admin, or osac-csi-driver" >&2; exit 1; }
+          [[ -n "${REALM_ADMIN_USERNAME}" && -n "${REALM_ADMIN_PASSWORD}" ]] || { echo "ERROR: keycloak-admin-credentials is missing admin-username or admin-password" >&2; exit 1; }
+          # OSAC-3884: Keycloak rejects an absolute browser callback when the
+          # osac-ui client's redirectUris are relative, so the UI's real URL is
+          # substituted into rootUrl/redirectUris/webOrigins here.
+          OSAC_UI_URL="${OSAC_UI_URL%/}"
+          # The rejected value is deliberately not echoed: it is unvalidated
+          # here, so a path or query on it could carry a token into the log.
+          [[ "${OSAC_UI_URL}" =~ ^https?://[A-Za-z0-9._-]+(:[0-9]+)?$ ]] || { echo "ERROR: OSAC_UI_URL must be an absolute scheme://host[:port] URL with no path; check the keycloak.uiUrl Helm value" >&2; exit 1; }
+          # http:// would return the authorization code to the browser
+          # unencrypted, so it is allowed only for local-development hosts.
+          if [[ "${OSAC_UI_URL}" == http://* ]]; then
+            OSAC_UI_HOST="${OSAC_UI_URL#http://}"; OSAC_UI_HOST="${OSAC_UI_HOST%%:*}"
+            case "${OSAC_UI_HOST}" in
+              localhost | *.localhost | 127.0.0.1) ;;
+              *) echo "ERROR: OSAC_UI_URL must use https:// for '${OSAC_UI_HOST}'; http:// is allowed only for local development (localhost, *.localhost, 127.0.0.1)" >&2; exit 1 ;;
+            esac
+          fi
+          json_escape_string() { python3 -c "import json,sys; print(json.dumps(sys.argv[1])[1:-1])" "$1"; }
+          escape_sed_replacement() { printf '%s' "$1" | sed -e 's/[\&#]/\\&/g'; }
+          sed \
+            -e "s#__OSAC_CONTROLLER_CLIENT_SECRET__#${CONTROLLER_SECRET}#" \
+            -e "s#__OSAC_ADMIN_CLIENT_SECRET__#${ADMIN_SECRET}#" \
+            -e "s#__OSAC_CSI_DRIVER_CLIENT_SECRET__#${CSI_DRIVER_SECRET}#" \
+            -e "s#__OSAC_REALM_ADMIN_USERNAME__#$(escape_sed_replacement "$(json_escape_string "${REALM_ADMIN_USERNAME}")")#" \
+            -e "s#__OSAC_REALM_ADMIN_PASSWORD__#$(escape_sed_replacement "$(json_escape_string "${REALM_ADMIN_PASSWORD}")")#" \
+            -e "s#__OSAC_UI_URL__#$(escape_sed_replacement "${OSAC_UI_URL}")#g" \
+            /realm-raw/realm.json > /realm/realm.json
+        env:
+        # Browser-facing base URL of the OSAC UI Route, e.g.
+        # https://osac-ui-<namespace>.<cluster ingress domain>. Intentionally
+        # empty: the resolver above rejects it, so applying this manifest
+        # unedited fails loudly instead of importing a realm whose osac-ui
+        # redirectUris point at someone else's hostname. Set it before applying
+        # -- the Helm chart sets it from keycloak.uiUrl.
+        - name: OSAC_UI_URL
+          value: ""
+        - name: REALM_ADMIN_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: keycloak-admin-credentials
+              key: admin-username
+        - name: REALM_ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: keycloak-admin-credentials
+              key: admin-password
+        volumeMounts:
+        - name: realm-raw
+          mountPath: /realm-raw
+          readOnly: true
+        - name: realm
+          mountPath: /realm
+      containers:
+      - name: keycloak
+        image: quay.io/keycloak/keycloak:26.6.4
+        imagePullPolicy: IfNotPresent
+        volumeMounts:
+        - name: realm
+          mountPath: /opt/keycloak/data/import
+          readOnly: true
+        - name: database-client-cert
+          mountPath: /secrets/database-client
+          readOnly: true
+        - name: tls-cert
+          mountPath: /secrets/tls
+          readOnly: true
+        env:
+        - name: KEYCLOAK_ADMIN
+          valueFrom:
+            secretKeyRef:
+              name: keycloak-admin-credentials
+              key: admin-username
+        - name: KEYCLOAK_ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: keycloak-admin-credentials
+              key: admin-password
+        - name: KC_HOSTNAME_STRICT
+          value: "true"
+        - name: KC_HOSTNAME_STRICT_HTTPS
+          value: "true"
+        - name: KC_HTTP_ENABLED
+          value: "false"
+        - name: KC_HTTPS_ENABLED
+          value: "true"
+        - name: KC_HTTPS_PORT
+          value: "8001"
+        - name: KC_HTTPS_CERTIFICATE_FILE
+          value: "/secrets/tls/tls.crt"
+        - name: KC_HTTPS_CERTIFICATE_KEY_FILE
+          value: "/secrets/tls/tls.key"
+        - name: KC_HOSTNAME
+          value: "keycloak.keycloak.svc.cluster.local"
+        - name: KC_DB
+          value: "postgres"
+        - name: KC_DB_URL
+          value: "jdbc:postgresql://keycloak-database:5432/keycloak?sslmode=require&sslcert=/secrets/database-client/tls.crt&sslkey=/secrets/database-client/key.der&sslrootcert=/secrets/database-client/ca.crt"
+        - name: KC_DB_USERNAME
+          value: keycloak
+        - name: KC_DB_PASSWORD
+          value: ""
+        args:
+        - start
+        - --import-realm
+        ports:
+        - name: https
+          containerPort: 8001
+        readinessProbe:
+          httpGet:
+            path: /realms/master
+            port: 8001
+            scheme: HTTPS
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /realms/master
+            port: 8001
+            scheme: HTTPS
+          initialDelaySeconds: 60
+          periodSeconds: 30
