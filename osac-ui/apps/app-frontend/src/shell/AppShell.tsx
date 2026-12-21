@@ -1,0 +1,389 @@
+import { type ReactNode } from 'react';
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Page, SkipToContent } from '@patternfly/react-core';
+
+import { ServiceTier } from '@osac/types';
+import BareMetalCatalogLaunchPage from '@osac/ui-components/components/BareMetalInstance/CreateWizard/BareMetalCatalogLaunchPage';
+import BareMetalInstanceCatalogItemDetailPage from '@osac/ui-components/components/BareMetalInstanceCatalogItem/Details/BareMetalInstanceCatalogItemDetailPage';
+import { CatalogItemCreatePage } from '@osac/ui-components/components/CatalogItem/CatalogItemCreatePage';
+import CatalogItemEditPage from '@osac/ui-components/components/CatalogItem/CatalogItemEditPage';
+import ClusterCatalogLaunchPage from '@osac/ui-components/components/Cluster/CreateWizard/ClusterCatalogLaunchPage';
+import ClusterCatalogItemDetailPage from '@osac/ui-components/components/ClusterCatalogItem/Details/ClusterCatalogItemDetailPage';
+import ErrorBoundary from '@osac/ui-components/components/ErrorBoundary/ErrorBoundary';
+import ExternalIpRoutes from '@osac/ui-components/components/ExternalIp/ExternalIpRoutes';
+import { ExternalIpPoolRoutes } from '@osac/ui-components/components/ExternalIpPool/ExternalIpPoolRoutes';
+import IdentityProviderRoutes from '@osac/ui-components/components/IdentityProvider/IdentityProviderRoutes';
+import ProjectRoutes from '@osac/ui-components/components/Project/ProjectRoutes';
+import ProjectMembershipRoutes from '@osac/ui-components/components/ProjectMembership/ProjectMembershipRoutes';
+import RoleBindingRoutes from '@osac/ui-components/components/RoleBinding/RoleBindingRoutes';
+import SecretRoutes from '@osac/ui-components/components/Secret/SecretRoutes';
+import VmCatalogLaunchPage from '@osac/ui-components/components/vm/CreateWizard/VmCatalogLaunchPage';
+import VMCatalogItemDetailPage from '@osac/ui-components/components/VMCatalogItem/Details/VMCatalogItemDetailPage';
+import { useSession } from '@osac/ui-components/hooks/use-session';
+import { useTranslation } from '@osac/ui-components/hooks/useTranslation';
+import AttachNatGatewayWizardPage from '@osac/ui-components/pages/networking/AttachNatGatewayWizardPage';
+import { SecurityGroupDetailPage } from '@osac/ui-components/pages/networking/SecurityGroupDetailPage';
+import { SecurityGroupsListPage } from '@osac/ui-components/pages/networking/SecurityGroupsListPage';
+import { SubnetDetailPage } from '@osac/ui-components/pages/networking/SubnetDetailPage';
+import { VirtualNetworkDetailPage } from '@osac/ui-components/pages/networking/VirtualNetworkDetailPage';
+import { VirtualNetworksListPage } from '@osac/ui-components/pages/networking/VirtualNetworksListPage';
+import { BareMetalRoutes } from '@osac/ui-components/pages/tenant/BareMetalRoutes';
+import CatalogPage from '@osac/ui-components/pages/tenant/CatalogPage';
+import { ClusterRoutes } from '@osac/ui-components/pages/tenant/ClusterRoutes';
+import { VmRoutes } from '@osac/ui-components/pages/tenant/VmRoutes';
+import { VolumeRoutes } from '@osac/ui-components/pages/tenant/VolumeRoutes';
+
+import { BareMetalInstanceTypeRoutes } from './BareMetalInstanceTypeRoutes';
+import { DiskImageRoutes } from './DiskImageRoutes';
+import { InstanceTypeRoutes } from './InstanceTypeRoutes';
+import { ServiceRoute } from './ServiceRoute';
+import { ShellMasthead } from './ShellMasthead';
+import { defaultRouteForRole } from './shellRoutes';
+import { ShellSidebar } from './ShellSidebar';
+import { StorageRoutes } from './StorageRoutes';
+import { TenantRoutes } from './TenantRoutes';
+
+const MAIN_CONTENT_ID = 'osac-main-content';
+
+const ShellRoute = ({ children }: { children: ReactNode }) => {
+  const { pathname } = useLocation();
+
+  return <ErrorBoundary key={pathname}>{children}</ErrorBoundary>;
+};
+
+export const AppShell = ({ logout }: { logout: () => Promise<void> }) => {
+  const { role } = useSession();
+  const { t } = useTranslation();
+
+  const defaultRoute = defaultRouteForRole(role);
+
+  return (
+    <Page
+      masthead={<ShellMasthead onLogout={logout} />}
+      sidebar={<ShellSidebar />}
+      isManagedSidebar
+      mainContainerId={MAIN_CONTENT_ID}
+      skipToContent={
+        <SkipToContent href={`#${MAIN_CONTENT_ID}`}>{t('Skip to content')}</SkipToContent>
+      }
+    >
+      <Routes>
+        <Route
+          path="/catalog"
+          element={
+            <ShellRoute>
+              <CatalogPage />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/catalog/vms"
+          element={
+            <ShellRoute>
+              <ServiceRoute service={ServiceTier.VMAAS}>
+                <CatalogPage routeKind="vm" />
+              </ServiceRoute>
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/catalog/clusters"
+          element={
+            <ShellRoute>
+              <ServiceRoute service={ServiceTier.CAAS}>
+                <CatalogPage routeKind="cluster" />
+              </ServiceRoute>
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/catalog/bare-metal"
+          element={
+            <ShellRoute>
+              <ServiceRoute service={ServiceTier.BMAAS}>
+                <CatalogPage routeKind="bm" />
+              </ServiceRoute>
+            </ShellRoute>
+          }
+        />
+        {(role === 'admin' || role === 'tenant-admin') && (
+          <>
+            <Route
+              path="/catalog/:kind/create"
+              element={
+                <ShellRoute>
+                  <CatalogItemCreatePage />
+                </ShellRoute>
+              }
+            />
+            <Route
+              path="/catalog/:kind/:id/edit"
+              element={
+                <ShellRoute>
+                  <CatalogItemEditPage />
+                </ShellRoute>
+              }
+            />
+          </>
+        )}
+        {(role === 'tenant-admin' || role === 'tenant-user') && (
+          <>
+            <Route
+              path="/catalog/vms/:id/launch"
+              element={
+                <ShellRoute>
+                  <ServiceRoute service={ServiceTier.VMAAS}>
+                    <VmCatalogLaunchPage />
+                  </ServiceRoute>
+                </ShellRoute>
+              }
+            />
+            <Route
+              path="/catalog/clusters/:id/launch"
+              element={
+                <ShellRoute>
+                  <ServiceRoute service={ServiceTier.CAAS}>
+                    <ClusterCatalogLaunchPage />
+                  </ServiceRoute>
+                </ShellRoute>
+              }
+            />
+            <Route
+              path="/catalog/bare-metal/:id/launch"
+              element={
+                <ShellRoute>
+                  <ServiceRoute service={ServiceTier.BMAAS}>
+                    <BareMetalCatalogLaunchPage />
+                  </ServiceRoute>
+                </ShellRoute>
+              }
+            />
+          </>
+        )}
+        <Route
+          path="/catalog/vms/:id"
+          element={
+            <ShellRoute>
+              <ServiceRoute service={ServiceTier.VMAAS}>
+                <VMCatalogItemDetailPage />
+              </ServiceRoute>
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/catalog/clusters/:id"
+          element={
+            <ShellRoute>
+              <ServiceRoute service={ServiceTier.CAAS}>
+                <ClusterCatalogItemDetailPage />
+              </ServiceRoute>
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/catalog/bare-metal/:id"
+          element={
+            <ShellRoute>
+              <ServiceRoute service={ServiceTier.BMAAS}>
+                <BareMetalInstanceCatalogItemDetailPage />
+              </ServiceRoute>
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/projects/*"
+          element={
+            <ShellRoute>
+              <ProjectRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/project-membership/*"
+          element={
+            <ShellRoute>
+              <ProjectMembershipRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/admin/tenants/*"
+          element={
+            <ShellRoute>
+              <TenantRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/admin/infrastructure/storage/*"
+          element={
+            <ShellRoute>
+              <StorageRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/admin/infrastructure/instance-types/*"
+          element={
+            <ShellRoute>
+              <ServiceRoute service={ServiceTier.VMAAS}>
+                <InstanceTypeRoutes />
+              </ServiceRoute>
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/admin/infrastructure/baremetal-instance-types/*"
+          element={
+            <ShellRoute>
+              <ServiceRoute service={ServiceTier.BMAAS}>
+                <BareMetalInstanceTypeRoutes />
+              </ServiceRoute>
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/admin/infrastructure/disk-images/*"
+          element={
+            <ShellRoute>
+              <DiskImageRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/admin/infrastructure/external-ip-pools/*"
+          element={
+            <ShellRoute>
+              <ExternalIpPoolRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/tenant/identity-provider/*"
+          element={
+            <ShellRoute>
+              <IdentityProviderRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/tenant/role-binding/*"
+          element={
+            <ShellRoute>
+              <RoleBindingRoutes />
+            </ShellRoute>
+          }
+        />
+        {role !== 'admin' && (
+          <>
+            <Route
+              path="/vms/*"
+              element={
+                <ShellRoute>
+                  <ServiceRoute service={ServiceTier.VMAAS}>
+                    <VmRoutes />
+                  </ServiceRoute>
+                </ShellRoute>
+              }
+            />
+            <Route
+              path="/clusters/*"
+              element={
+                <ShellRoute>
+                  <ServiceRoute service={ServiceTier.CAAS}>
+                    <ClusterRoutes />
+                  </ServiceRoute>
+                </ShellRoute>
+              }
+            />
+            <Route
+              path="/bare-metal/*"
+              element={
+                <ShellRoute>
+                  <ServiceRoute service={ServiceTier.BMAAS}>
+                    <BareMetalRoutes />
+                  </ServiceRoute>
+                </ShellRoute>
+              }
+            />
+          </>
+        )}
+        {role === 'tenant-admin' && (
+          <Route
+            path="/storage/volumes/*"
+            element={
+              <ShellRoute>
+                <VolumeRoutes />
+              </ShellRoute>
+            }
+          />
+        )}
+        <Route
+          path="/networking/virtual-networks"
+          element={
+            <ShellRoute>
+              <VirtualNetworksListPage />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/networking/virtual-networks/:id/nat-gateway/attach"
+          element={
+            <ShellRoute>
+              <AttachNatGatewayWizardPage />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/networking/virtual-networks/:id"
+          element={
+            <ShellRoute>
+              <VirtualNetworkDetailPage />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/networking/subnets/:id"
+          element={
+            <ShellRoute>
+              <SubnetDetailPage />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/networking/security-groups"
+          element={
+            <ShellRoute>
+              <SecurityGroupsListPage />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/networking/security-groups/:id"
+          element={
+            <ShellRoute>
+              <SecurityGroupDetailPage />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/networking/external-ips/*"
+          element={
+            <ShellRoute>
+              <ExternalIpRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/secrets/*"
+          element={
+            <ShellRoute>
+              <SecretRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route path="*" element={<Navigate to={defaultRoute} replace />} />
+      </Routes>
+    </Page>
+  );
+};

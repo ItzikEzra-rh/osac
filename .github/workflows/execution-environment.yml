@@ -1,0 +1,113 @@
+---
+name: "Build execution environment"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'osac-aap/**'
+      - '!osac-aap/LICENSE'
+      - '!osac-aap/**/*.md'
+      - '!osac-aap/docs/**'
+
+jobs:
+  build-execution-environment:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+
+      - name: "Set up Python"
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version-file: "osac-aap/pyproject.toml"
+
+      - name: Install the project
+        working-directory: osac-aap
+        run: uv sync --locked --all-extras --group development
+
+      - name: Build execution enviroment
+        working-directory: osac-aap
+        run: |
+          uv tool run ansible-builder build -vvv                        \
+                                            --container-runtime podman  \
+                                            --tag "osac-ee"         \
+                                            -f "./execution-environment/execution-environment.yaml"
+
+      - name: Extract metadata (tags, labels)
+        if: github.event_name != 'pull_request'
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6
+        with:
+          # Hardcoded rather than ghcr.io/${{ github.repository }}: that now
+          # resolves to ghcr.io/osac-project/osac for every component's build
+          # workflow post-merge (see OSAC-3490), colliding on mutable tags.
+          # Keeping this component's pre-merge image identity stable instead.
+          images: ghcr.io/osac-project/osac-aap
+          tags: |
+            type=sha
+            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', 'main') }}
+
+      - name: Log against GHCR
+        if: github.event_name != 'pull_request'
+        run: |
+          echo ${{ secrets.GITHUB_TOKEN }} | podman login --username ${{ github.actor }} --password-stdin ghcr.io
+
+      - name: Push execution environment image
+        id: push
+        if: github.event_name != 'pull_request'
+        run: |
+          # Every tag below points at the one locally-built "osac-ee" image, so
+          # they all resolve to the same digest -- pushing captures it once
+          # (from the last tag pushed) for the cosign step to sign by digest.
+          for tag in $(echo "${{ steps.meta.outputs.tags }}" | tr '\n' ' '); do
+            podman tag "osac-ee" "${tag}"
+            podman push --digestfile=digest.txt "${tag}"
+          done
+          echo "digest=$(cat digest.txt)" >> "$GITHUB_OUTPUT"
+
+  # Signing gets its own job, granted id-token: write only here, rather than
+  # on build-execution-environment -- that job also runs (build-only, no
+  # push) on pull_request with PR-controlled execution-environment.yaml
+  # content, so it must never hold the OIDC permission that mints Fulcio
+  # signing certs.
+  sign-execution-environment:
+    needs: build-execution-environment
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log into registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sign image with cosign
+        uses: ./.github/actions/cosign-sign-image
+        with:
+          image: ghcr.io/osac-project/osac-aap@${{ needs.build-execution-environment.outputs.digest }}
