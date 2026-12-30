@@ -775,6 +775,57 @@ def test_wait_for_worker_installation_reports_the_install_stage(
     ]
 
 
+def test_wait_for_worker_installation_fails_promptly_on_terminal_installation_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installing = _agent(name="agent-0", currentStage="Installing", installationPercentage=10)
+    failed = _agent(name="agent-1", state="error")
+    failed["status"]["conditions"] = [
+        {
+            "type": "Installed",
+            "status": "False",
+            "reason": "InstallationFailed",
+            "message": "podman pull failed: unexpected EOF while reading a Quay image layer",
+        }
+    ]
+    observations = iter([[installing], [installing, failed]])
+    k8s = Mock()
+    k8s.list_json.side_effect = lambda **_kwargs: {"items": next(observations)}
+    monkeypatch.setattr(runner.time, "sleep", lambda _delay: None)
+
+    with pytest.raises(
+        helpers.WorkerInstallationFailed,
+        match="order-a worker Agent agent-1 installation terminally failed: "
+        "InstallationFailed: podman pull failed: unexpected EOF while reading a Quay image layer",
+    ):
+        helpers.wait_for_worker_installation(k8s=k8s, co_name="order-a", namespace="osac", expected_agents=2)
+
+    # The wait stopped on the second observation: the third poll never ran, so
+    # list_json was called exactly twice (registration would keep going).
+    assert k8s.list_json.call_count == 2
+
+
+def test_wait_for_worker_installation_ignores_non_terminal_conditions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending = _agent(name="agent-0", currentStage="Installing", installationPercentage=10)
+    pending["status"]["conditions"] = [{"type": "Installed", "status": "False", "reason": "InstallationInProgress"}]
+    other_reason = _agent(name="agent-1", state="error")
+    other_reason["status"]["conditions"] = [{"type": "Ready", "status": "False", "reason": "InstallationFailed"}]
+    finished = [
+        _agent(name="agent-0", state="installed", installed=True),
+        _agent(name="agent-1", state="installed", installed=True),
+    ]
+    observations = iter([[pending, other_reason], finished])
+    k8s = Mock()
+    k8s.list_json.side_effect = lambda **_kwargs: {"items": next(observations)}
+    monkeypatch.setattr(runner.time, "sleep", lambda _delay: None)
+
+    helpers.wait_for_worker_installation(k8s=k8s, co_name="order-a", namespace="osac", expected_agents=2)
+
+    assert k8s.list_json.call_count == 2
+
+
 @pytest.mark.parametrize(("section", "field"), [("debugInfo", "stateInfo"), ("progress", "currentStage")])
 @pytest.mark.parametrize(
     ("text", "expected"),

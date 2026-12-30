@@ -26,6 +26,41 @@ from tests.e2e.core.wait_kinds import WaitResourceKind
 
 logger = logging.getLogger(__name__)
 
+_INSTALLATION_FAILED_REASON = "InstallationFailed"
+
+
+class WorkerInstallationFailed(AssertionError):
+    """A worker Agent terminally failed installation while the wait polled.
+
+    Raised as soon as any Agent's Installed condition reports InstallationFailed,
+    ending the install wait with that Agent's reason instead of burning the
+    whole retry budget on a generic timeout. Subclasses AssertionError so the
+    failure fails the test the same way wait_for_cluster_ready's terminal
+    phase check does.
+    """
+
+
+def _agent_installation_failed(agent: dict[str, Any]) -> str | None:
+    """The Agent's InstallationFailed reason and message, or None when it did not fail.
+
+    A terminal Installed=False condition with reason InstallationFailed means no
+    amount of further polling installs this worker, so the wait must stop; other
+    conditions (installed, pending, or any other reason) keep the wait running.
+    Free-form fields are sanitized the same way the timeout diagnostics are.
+    """
+    conditions = agent.get("status", {}).get("conditions", [])
+    for condition in conditions:
+        if (
+            condition.get("type") == "Installed"
+            and condition.get("status") == "False"
+            and condition.get("reason") == _INSTALLATION_FAILED_REASON
+        ):
+            reason = condition.get("reason", "")
+            message = _one_line(condition.get("message", ""))
+            return f"{reason}: {message}" if message else reason or _INSTALLATION_FAILED_REASON
+    return None
+
+
 _POOL_READY_STATE = "EXTERNAL_IP_POOL_STATE_READY"
 _SUBNET_READY_STATE = "SUBNET_STATE_READY"
 _VIRTUAL_NETWORK_READY_STATE = "VIRTUAL_NETWORK_STATE_READY"
@@ -863,6 +898,13 @@ def wait_for_worker_installation(*, k8s: K8sClient, co_name: str, namespace: str
         nonlocal previous, last_agents
         agents = cluster_order_agents(k8s=k8s, co_name=co_name, namespace=namespace)
         last_agents = agents
+        for agent in agents:
+            failure = _agent_installation_failed(agent)
+            if failure is not None:
+                raise WorkerInstallationFailed(
+                    f"{co_name} worker Agent {agent.get('metadata', {}).get('name', '<unknown>')} "
+                    f"installation terminally failed: {failure}"
+                )
         installed = sum(1 for agent in agents if _agent_installed(agent))
         pending = sorted({_agent_install_progress(agent) for agent in agents if not _agent_installed(agent)})
         current = "; ".join(pending)
